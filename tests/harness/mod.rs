@@ -126,7 +126,6 @@ impl MockProxy {
         let port = addr.port();
 
         let handle = tokio::spawn(async move {
-            // Accept connections in a loop
             while let Ok((mut stream, _)) = listener.accept().await {
                 let config = config.clone();
                 tokio::spawn(async move {
@@ -137,7 +136,6 @@ impl MockProxy {
                     };
                     let request = String::from_utf8_lossy(&buf[..n]);
 
-                    // Check for duplicate CL and decide response
                     let has_duplicate_cl = request
                         .lines()
                         .filter(|l| l.to_lowercase().starts_with("content-length:"))

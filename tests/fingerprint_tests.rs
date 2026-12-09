@@ -11,8 +11,6 @@ use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-// ========== Proxy Detection via Mock Servers ==========
-
 async fn start_mock_server(server_header: &str, extra_headers: &str) -> (String, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -107,8 +105,6 @@ async fn test_fingerprint_haproxy() {
         .unwrap();
     assert_eq!(result.detected_proxy, ProxyType::HAProxy);
 }
-
-// ========== suggest_checks Tests ==========
 
 #[test]
 fn test_suggest_checks_nginx_prioritizes_cl_te() {

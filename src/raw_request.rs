@@ -84,9 +84,7 @@ pub fn merge_headers(mut captured: Vec<String>, user: &[String]) -> Vec<String> 
 /// (`GET https://host/path HTTP/1.1`) derive the host, port and scheme from the
 /// line itself.
 pub fn parse_raw_request(content: &str) -> Result<RawRequest> {
-    // Normalize CRLF to LF before splitting so a trailing single CRLF after the
-    // last header cannot be mistaken for the required blank separator. The
-    // separator is the first exact empty line, represented by `\n\n` here.
+    // Require a full blank line so one trailing CRLF cannot end the header section.
     let normalized = content.replace("\r\n", "\n");
     let (header_section, body) = normalized.split_once("\n\n").ok_or_else(|| {
         SmugglexError::InvalidInput(
@@ -105,9 +103,7 @@ pub fn parse_raw_request(content: &str) -> Result<RawRequest> {
         .next()
         .ok_or_else(|| SmugglexError::InvalidInput("raw request missing method".to_string()))?
         .to_string();
-    // Guard against pointing `--raw-request` at a non-HTTP file (e.g. an accidental
-    // JSON or HTML document): a valid method is an RFC 7230 token, so anything with
-    // quotes/braces/colons gives a clear error instead of a baffling downstream one.
+    // Require an RFC 7230 method token to reject accidental non-HTTP input early.
     validate_http_method(&method)?;
     let target_raw = parts
         .next()
@@ -132,7 +128,6 @@ pub fn parse_raw_request(content: &str) -> Result<RawRequest> {
         ));
     }
 
-    // Headers run until the first blank line; everything after is the body.
     let mut headers: Vec<String> = Vec::new();
     let mut host_header: Option<String> = None;
     let had_body = !body.is_empty();
@@ -188,10 +183,6 @@ fn parse_origin_form(
     })?;
     validate_host_header_value(&host_header)?;
     let (host, port) = split_host_port(&host_header)?;
-    // A present-but-empty Host (`Host:` or `Host:   `) leaves no connection
-    // target; rejecting it here fails fast with a clear message instead of a
-    // confusing downstream "URL parse error: empty host" against the synthetic
-    // connect URL.
     if host.is_empty() {
         return Err(SmugglexError::InvalidInput(
             "raw request Host header is empty (required to determine the target)".to_string(),
@@ -219,33 +210,23 @@ fn parse_absolute_form(
 ) -> Result<RawRequest> {
     let url = url::Url::parse(target_raw)
         .map_err(|e| SmugglexError::InvalidInput(format!("invalid request target: {}", e)))?;
-    // Use `host()` (not `host_str()`) so IPv6 literals keep their brackets
-    // (`[::1]`); the unbracketed form would build invalid URLs and Host headers.
+    // Use `host()` to preserve the brackets required by IPv6 URLs and Host headers.
     let host = url
         .host()
         .ok_or_else(|| SmugglexError::InvalidInput("request target has no host".to_string()))?
         .to_string();
     let port = url.port();
 
-    // Preserve the literal request-target (path + query + any fragment) verbatim
-    // rather than reading `url.path()`/`url.query()`, which normalize dot-segments
-    // (`/a/../b` → `/b`) and drop everything after `#`. Slice the original string
-    // from where the authority ends — the first `/`, `?` or `#` after the
-    // `scheme://` prefix — none of which can appear unescaped in the authority.
-    // `url.scheme()` is lowercased but the same length as the captured scheme, so
-    // the byte offset is correct even for `HTTP://`.
+    // Slice the original target to preserve dot-segments and fragments.
+    // The first `/`, `?`, or `#` after the scheme marks the end of the authority.
     let after_scheme = &target_raw[url.scheme().len() + 3..];
     let target = match after_scheme.find(['/', '?', '#']) {
-        // A real path: take it (and everything after) as-is.
         Some(i) if after_scheme.as_bytes()[i] == b'/' => after_scheme[i..].to_string(),
-        // Query/fragment but no path (`http://host?q`): synthesize a root path so
-        // the request-target stays valid origin-form (`/?q`).
+        // A query or fragment without a path still needs a leading slash.
         Some(i) => format!("/{}", &after_scheme[i..]),
-        // Authority only (`http://host`): default to root.
         None => "/".to_string(),
     };
 
-    // Prefer an explicit Host header; otherwise reconstruct it from the URL.
     let host_header = host_header.unwrap_or_else(|| match port {
         Some(p) => format!("{}:{}", host, p),
         None => host.clone(),
@@ -329,10 +310,7 @@ fn split_host_port(host_value: &str) -> Result<(String, Option<u16>)> {
             if !host.is_empty()
                 && !port.is_empty()
                 && port.chars().all(|c| c.is_ascii_digit())
-                // Only split off a port when the host part is unambiguous: a
-                // bracketed IPv6 literal (`[::1]`) or a host with no embedded
-                // colon. An unbracketed IPv6 literal like `::1` would otherwise
-                // be mis-split into host ":" + port "1"; return it whole instead.
+                // Split ports only for bracketed IPv6 or hosts without embedded colons.
                 && (host.ends_with(']') || !host.contains(':')) =>
         {
             let parsed = port.parse::<u16>().map_err(|_| {
@@ -343,11 +321,7 @@ fn split_host_port(host_value: &str) -> Result<(String, Option<u16>)> {
             })?;
             Ok((host.to_string(), Some(parsed)))
         }
-        // Trailing colon with no port (`example.com:` / `[::1]:`) — a common
-        // copy-paste artifact. Drop the empty port so the host is usable, but
-        // only when the host part is unambiguous (bracketed IPv6 or no embedded
-        // colon), mirroring the split guard above so an unbracketed IPv6 like
-        // `fe80::` is returned whole instead of being truncated to `fe80:`.
+        // Discard an empty port only when the colon is unambiguous.
         Some((host, "")) if !host.is_empty() && (host.ends_with(']') || !host.contains(':')) => {
             Ok((host.to_string(), None))
         }
@@ -375,7 +349,6 @@ mod tests {
         assert_eq!(parsed.port, None);
         assert_eq!(parsed.scheme, None);
         assert_eq!(parsed.host_header, "example.com");
-        // Host and Content-Length are stripped; the rest is preserved in order.
         assert_eq!(
             parsed.headers,
             vec![
@@ -431,7 +404,6 @@ mod tests {
         let parsed = parse_raw_request(raw).unwrap();
         assert_eq!(parsed.host, "example.com");
         assert_eq!(parsed.port, Some(8443));
-        // The emitted Host header keeps the port intact.
         assert_eq!(parsed.host_header, "example.com:8443");
     }
 
@@ -439,8 +411,6 @@ mod tests {
     fn extracts_bracketed_ipv6_host_from_origin_form() {
         let raw = "GET /status HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
         let parsed = parse_raw_request(raw).unwrap();
-        // Brackets are preserved so the synthetic URL `https://[::1]:8080/...`
-        // and the emitted Host header stay valid.
         assert_eq!(parsed.host, "[::1]");
         assert_eq!(parsed.port, Some(8080));
         assert_eq!(parsed.host_header, "[::1]:8080");
@@ -546,8 +516,6 @@ mod tests {
                    Accept: */*\r\n\
                    \r\n";
         let parsed = parse_raw_request(raw).unwrap();
-        // IPv6 literals keep their brackets so the synthetic URL and emitted
-        // Host header are valid.
         assert_eq!(parsed.host, "[::1]");
         assert_eq!(parsed.port, Some(8080));
         assert_eq!(parsed.scheme, Some("http".to_string()));
@@ -595,8 +563,6 @@ mod tests {
 
     #[test]
     fn errors_on_empty_host_header() {
-        // A present-but-empty (or whitespace-only) Host value must be rejected,
-        // not silently accepted as an empty connection host.
         for raw in [
             "GET / HTTP/1.1\r\nHost:\r\n\r\n",
             "GET / HTTP/1.1\r\nHost:    \r\n\r\n",
@@ -643,7 +609,6 @@ mod tests {
             split_host_port("fe80::1").unwrap(),
             ("fe80::1".to_string(), None)
         );
-        // Bracketed IPv6 with an explicit port still splits correctly.
         assert_eq!(
             split_host_port("[::1]:8080").unwrap(),
             ("[::1]".to_string(), Some(8080))
@@ -762,7 +727,6 @@ mod tests {
             split_host_port("fe80::").unwrap(),
             ("fe80::".to_string(), None)
         );
-        // Full parse path: a trailing-colon Host yields a clean connect URL.
         let raw = parse_raw_request("GET /a HTTP/1.1\r\nHost: example.com:\r\n\r\n").unwrap();
         assert_eq!(raw.host, "example.com");
         assert_eq!(raw.connect_url("https"), "https://example.com:443/");
@@ -770,7 +734,6 @@ mod tests {
 
     #[test]
     fn split_host_port_errors_on_out_of_range_port() {
-        // All-digit but > 65535: a clear authoring mistake, not "no port".
         let err = split_host_port("example.com:99999").unwrap_err();
         assert!(matches!(err, SmugglexError::InvalidInput(_)));
         // And it surfaces through the full parse path.
@@ -783,8 +746,6 @@ mod tests {
 
     #[test]
     fn errors_on_non_http_first_line() {
-        // Pointing --raw-request at an accidental JSON/HTML file must fail fast with
-        // a clear message rather than scanning a garbage method/target.
         for junk in [
             "{\"foo\": \"bar\"}\r\n\r\n",
             "<!DOCTYPE html>\r\n<html></html>\r\n",

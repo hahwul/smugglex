@@ -21,10 +21,8 @@ fn atomic_write(path: &str, contents: &str) -> std::io::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("smugglex-output");
-    // Temp file alongside the destination so the final rename stays on the same
-    // filesystem (a cross-device rename would fail). Tag with the PID *and* a
-    // per-call sequence number so concurrent writers in the same process don't
-    // clobber each other's temp file mid-write.
+    // Keep the temp file on the same filesystem for an atomic rename.
+    // The PID and per-process sequence keep concurrent writers' temp paths distinct.
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(".{}.{}.{}.tmp", name, std::process::id(), seq);
     let tmp = match dest.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -75,8 +73,7 @@ pub fn log_scan_results(
         match serde_json::to_string_pretty(&scan_results) {
             Ok(json_output) => println!("{}", json_output),
             Err(e) => {
-                // Never fall back to human-readable stdout here: callers that
-                // requested JSON must always be able to parse stdout.
+                // Keep stdout parseable for JSON callers even when serialization fails.
                 eprintln!("ERR failed to serialize results to JSON: {}", e);
                 println!(
                     "{}",
@@ -245,11 +242,9 @@ mod tests {
         let dest_str = dest.to_str().unwrap();
 
         atomic_write(dest_str, "OLD").unwrap();
-        // Overwriting must leave a complete, valid final file (not a truncated one).
         atomic_write(dest_str, "NEW-CONTENT").unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "NEW-CONTENT");
 
-        // The sibling temp file must be renamed away, not left behind.
         let leftover_tmp = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -261,17 +256,12 @@ mod tests {
 
     #[test]
     fn atomic_write_errors_on_unwritable_path() {
-        // Parent directory does not exist → error surfaced, nothing created.
         let res = atomic_write("/nonexistent-smugglex-dir/sub/report.json", "DATA");
         assert!(res.is_err());
     }
 
     #[test]
     fn atomic_write_concurrent_writers_do_not_corrupt() {
-        // Many threads write the SAME destination at once.
-        // Each uses a distinct temp file, so the final
-        // content is always exactly one writer's payload — never a truncated or
-        // interleaved mix — and no temp files are left behind.
         let dir = std::env::temp_dir().join(format!("smugglex-atomic-conc-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let dest = dir.join("report.json");
@@ -289,14 +279,12 @@ mod tests {
             }
         });
 
-        // The surviving content must be one complete, valid payload.
         let final_content = fs::read_to_string(&dest).unwrap();
         assert!(
             valid.contains(&final_content),
             "final content {final_content:?} was corrupted/interleaved"
         );
 
-        // No temp files left behind by any writer.
         let leftover_tmp = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())

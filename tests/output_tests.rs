@@ -90,7 +90,6 @@ fn test_save_results_to_file_creates_json() {
     let result = save_results_to_file(output_path, "http://example.com", "GET", results, &None);
     assert!(result.is_ok());
 
-    // Verify the file was created and contains valid JSON
     let content = fs::read_to_string(output_path).unwrap();
     let parsed: ScanResults = serde_json::from_str(&content).unwrap();
     assert_eq!(parsed.target, "http://example.com");
@@ -107,7 +106,6 @@ fn test_save_results_to_file_creates_json() {
         );
     }
 
-    // Cleanup
     fs::remove_file(output_path).ok();
 }
 
@@ -146,7 +144,6 @@ fn test_save_results_to_file_with_fingerprint() {
     assert_eq!(fp.detected_proxy, "nginx");
     assert_eq!(fp.server_header, Some("nginx/1.24.0".to_string()));
 
-    // Cleanup
     fs::remove_file(output_path).ok();
 }
 
@@ -163,7 +160,6 @@ fn test_save_results_to_file_empty_results() {
     let parsed: ScanResults = serde_json::from_str(&content).unwrap();
     assert!(parsed.checks.is_empty());
 
-    // Cleanup
     fs::remove_file(output_path).ok();
 }
 

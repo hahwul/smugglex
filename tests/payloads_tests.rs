@@ -565,8 +565,6 @@ fn test_content_length_values() {
     }
 }
 
-// ========== New tests for PortSwigger http-request-smuggler patterns ==========
-
 #[test]
 fn test_portswigger_underjoin_pattern() {
     // Test that underscore variation (underjoin1) is present

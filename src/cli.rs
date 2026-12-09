@@ -379,16 +379,12 @@ mod tests {
 
     #[test]
     fn unknown_check_names_flags_only_unrecognized() {
-        // A mix of valid and typo'd names returns just the unknown ones.
         assert_eq!(
             unknown_check_names("clte,cl-te,h2"),
             vec!["clte".to_string()]
         );
-        // All valid → empty.
         assert!(unknown_check_names("cl-te, te-cl , h2-downgrade").is_empty());
-        // Empty segments are ignored.
         assert!(unknown_check_names("cl-te,,  ,h2").is_empty());
-        // All invalid → every name reported.
         assert_eq!(
             unknown_check_names("clte,CL-TE,cl_te"),
             vec!["clte".to_string(), "CL-TE".to_string(), "cl_te".to_string()]
@@ -441,7 +437,6 @@ mod tests {
     fn timeout_zero_is_rejected_at_parse_time() {
         // `-t 0` makes every request elapse instantly; clap must reject it.
         assert!(Cli::try_parse_from(["smugglex", "http://x", "-t", "0"]).is_err());
-        // A positive timeout still parses.
         let cli = Cli::try_parse_from(["smugglex", "http://x", "-t", "5"]).unwrap();
         assert_eq!(cli.timeout, 5);
     }
@@ -454,7 +449,6 @@ mod tests {
         assert!(Cli::try_parse_from(["smugglex", "http://x", "--baseline-count", "0"]).is_err());
         assert!(Cli::try_parse_from(["smugglex", "http://x", "--max-payloads", "0"]).is_err());
 
-        // Positive values still parse.
         let cli = Cli::try_parse_from([
             "smugglex",
             "http://x",

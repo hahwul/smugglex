@@ -145,10 +145,7 @@ fn identify_proxy(headers: &HashMap<String, String>) -> ProxyType {
         if server_lower.contains("nginx") {
             return ProxyType::Nginx;
         }
-        // Apache Traffic Server advertises `Server: Apache Traffic Server/x.y`,
-        // which contains the substring "apache". Detect it BEFORE the generic
-        // Apache branch, otherwise an ATS instance is misidentified as Apache
-        // and the check-ordering heuristic keyed off it is wrong.
+        // Match Apache Traffic Server before Apache because both names contain "apache".
         if contains_word(&server_lower, "trafficserver")
             || contains_word(&server_lower, "traffic server")
             || contains_word(&server_lower, "ats")
@@ -282,8 +279,6 @@ mod tests {
 
     #[test]
     fn parse_response_headers_stops_at_body_boundary() {
-        // Lines after the first blank line are the body and must NOT be parsed
-        // as headers, even when they look header-shaped.
         let response =
             "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\nx-fake-header: injected\r\nmore: body";
         let headers = parse_response_headers(response);
@@ -514,10 +509,6 @@ mod tests {
 
     #[test]
     fn test_identify_ats_trafficserver_form() {
-        // The canonical `Server: Apache Traffic Server/x.y` form contains the
-        // substring "apache", so it must still resolve to ATS (not Apache). This
-        // is the exact regression fixed by ordering the ATS check first; the old
-        // test overwrote the header key and never actually exercised this form.
         for server in [
             "Apache Traffic Server",
             "Apache Traffic Server/9.1",

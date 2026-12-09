@@ -129,7 +129,6 @@ impl Mutator {
     fn mutate_cl_value(&mut self, payload: &str) -> String {
         if let Some(header) = find_header_case_insensitive(payload, "content-length") {
             let rest = &payload[header.value_start..header.value_end];
-            // Find the numeric value
             let trimmed = rest.trim_start();
             let skip_ws = rest.len() - trimmed.len();
             let num_end = trimmed
@@ -141,9 +140,7 @@ impl Mutator {
                 let mutation_type = self.rand_index(4);
                 let new_val = match mutation_type {
                     0 => format!("0{}", val), // leading zero
-                    // Saturating so a seed declaring `Content-Length: i64::MAX`
-                    // cannot overflow (a debug panic / release wrap to a negative
-                    // length); it simply stays at i64::MAX.
+                    // Saturate at `i64::MAX` to avoid an overflow when incrementing.
                     1 => format!("{}", val.saturating_add(1)), // off-by-one up
                     2 => format!("{} ", val),                  // trailing space
                     3 => format!(" {}", val),                  // leading space
@@ -184,14 +181,12 @@ impl Mutator {
         if let Some(header) = find_header_case_insensitive(payload, "transfer-encoding") {
             let before = self.rand_index(2) == 0;
             if before {
-                // Find start of line (previous \n)
                 let mut result = payload[..header.line_start].to_string();
                 result.push_str(junk);
                 result.push_str("\r\n");
                 result.push_str(&payload[header.line_start..]);
                 result
             } else {
-                // Find end of TE line
                 let mut result = payload[..header.line_end].to_string();
                 result.push_str(junk);
                 result.push_str("\r\n");
@@ -561,7 +556,6 @@ mod tests {
 
         let r1 = m1.mutate_payloads(&seeds);
         let r2 = m2.mutate_payloads(&seeds);
-        // Both contain the original, but mutants should differ
         assert_ne!(r1, r2);
     }
 
@@ -578,7 +572,6 @@ mod tests {
         });
         let result = m.mutate_payloads(&seeds);
 
-        // Check no duplicates
         let unique: HashSet<_> = result.iter().collect();
         assert_eq!(result.len(), unique.len());
     }
@@ -595,7 +588,6 @@ mod tests {
         });
         let result = m.mutate_payloads(&seeds);
 
-        // First entry should be the original
         assert_eq!(result[0], seeds[0]);
     }
 

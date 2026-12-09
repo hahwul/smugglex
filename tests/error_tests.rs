@@ -126,7 +126,6 @@ fn test_from_serde_json_error() {
 #[test]
 fn test_error_trait_source() {
     let err = SmugglexError::HttpRequest("test".to_string());
-    // Since SmugglexError doesn't implement source (no underlying cause), it should return None
     assert!(err.source().is_none());
 }
 
@@ -134,7 +133,6 @@ fn test_error_trait_source() {
 #[test]
 fn test_error_trait_implementation() {
     let err = SmugglexError::InvalidInput("test".to_string());
-    // Just ensure it implements Error trait by calling methods
     let _description = err.to_string();
     assert!(err.source().is_none());
 }
@@ -142,11 +140,9 @@ fn test_error_trait_implementation() {
 /// Test error conversion chain
 #[test]
 fn test_error_conversion_chain() {
-    // Test that we can convert through multiple layers if needed
     let io_err = io::Error::other("underlying error");
     let smugglex_err: SmugglexError = io_err.into();
 
-    // Ensure it's the correct variant
     match smugglex_err {
         SmugglexError::Io(_) => {}
         _ => panic!("Expected Io variant"),

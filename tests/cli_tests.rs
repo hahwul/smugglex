@@ -76,7 +76,6 @@ fn test_urls_with_headers() {
     assert_eq!(cli.headers[1], "Authorization: Bearer token");
 }
 
-// Test default values
 #[test]
 fn test_default_method() {
     let cli = Cli::parse_from(["smugglex", "http://example.com"]);
@@ -101,7 +100,6 @@ fn test_default_use_cookies_false() {
     assert!(!cli.use_cookies, "use_cookies should be false by default");
 }
 
-// Test various HTTP methods
 #[test]
 fn test_various_http_methods() {
     let methods = vec!["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"];
@@ -112,7 +110,6 @@ fn test_various_http_methods() {
     }
 }
 
-// Test timeout values
 #[test]
 fn test_various_timeout_values() {
     let timeouts = vec![1, 5, 10, 30, 60, 120];
@@ -124,7 +121,6 @@ fn test_various_timeout_values() {
     }
 }
 
-// Test output file option
 #[test]
 fn test_output_file_option() {
     let cli = Cli::parse_from(["smugglex", "http://example.com", "-o", "results.json"]);
@@ -137,7 +133,6 @@ fn test_no_output_file() {
     assert_eq!(cli.output, None, "Output should be None by default");
 }
 
-// Test checks option
 #[test]
 fn test_checks_option_single() {
     let cli = Cli::parse_from(["smugglex", "http://example.com", "-c", "cl-te"]);
@@ -156,7 +151,6 @@ fn test_no_checks_option() {
     assert_eq!(cli.checks, None, "Checks should be None by default");
 }
 
-// Test vhost option
 #[test]
 fn test_vhost_option() {
     let cli = Cli::parse_from([
@@ -174,14 +168,12 @@ fn test_no_vhost_option() {
     assert_eq!(cli.vhost, None, "Vhost should be None by default");
 }
 
-// Test cookies option
 #[test]
 fn test_cookies_option() {
     let cli = Cli::parse_from(["smugglex", "http://example.com", "--cookies"]);
     assert!(cli.use_cookies, "use_cookies should be true");
 }
 
-// Test export-payloads option
 #[test]
 fn test_export_payloads_option() {
     let cli = Cli::parse_from([
@@ -199,7 +191,6 @@ fn test_no_export_payloads_option() {
     assert_eq!(cli.export_dir, None, "export_dir should be None by default");
 }
 
-// Test format option
 #[test]
 fn test_format_default_plain() {
     let cli = Cli::parse_from(["smugglex", "http://example.com"]);
@@ -351,7 +342,6 @@ fn test_json_rejects_invalid_exploit_ports_before_scanning() {
     );
 }
 
-// Test exit-first option
 #[test]
 fn test_exit_first_short_flag() {
     let cli = Cli::parse_from(["smugglex", "http://example.com", "-1"]);
@@ -373,7 +363,6 @@ fn test_default_exit_first_false() {
     assert!(!cli.exit_first, "exit_first should be false by default");
 }
 
-// Test combinations
 #[test]
 fn test_all_options_combined() {
     let cli = Cli::parse_from([
@@ -414,59 +403,49 @@ fn test_all_options_combined() {
     assert!(matches!(cli.format, OutputFormat::Json));
 }
 
-// Test HTTPS URLs
 #[test]
 fn test_https_urls() {
     let cli = Cli::parse_from(["smugglex", "https://secure.example.com"]);
     assert_eq!(cli.urls[0], "https://secure.example.com");
 }
 
-// Test URLs with paths
 #[test]
 fn test_urls_with_paths() {
     let cli = Cli::parse_from(["smugglex", "http://example.com/api/v1/test"]);
     assert_eq!(cli.urls[0], "http://example.com/api/v1/test");
 }
 
-// Test URLs with ports
 #[test]
 fn test_urls_with_ports() {
     let cli = Cli::parse_from(["smugglex", "http://example.com:8080"]);
     assert_eq!(cli.urls[0], "http://example.com:8080");
 }
 
-// Test empty headers list
 #[test]
 fn test_no_headers() {
     let cli = Cli::parse_from(["smugglex", "http://example.com"]);
     assert_eq!(cli.headers.len(), 0, "Headers should be empty by default");
 }
 
-// Test error cases for CLI parsing
 #[test]
 fn test_invalid_timeout_negative() {
     let _result = Cli::try_parse_from(["smugglex", "http://example.com", "-t", "-1"]);
-    // Note: clap may not validate negative values, so this might pass
 }
 
 #[test]
 fn test_invalid_timeout_non_numeric() {
     let _result = Cli::try_parse_from(["smugglex", "http://example.com", "-t", "abc"]);
-    // Note: clap may not validate numeric values, so this might pass
 }
 
 #[test]
 fn test_invalid_method() {
     let _result = Cli::try_parse_from(["smugglex", "http://example.com", "-m", "INVALID"]);
-    // Note: clap may not validate method names, so this might pass
-    // But we can test for unknown flags
     let result = Cli::try_parse_from(["smugglex", "http://example.com", "--invalid-flag"]);
     assert!(result.is_err(), "Unknown flag should be invalid");
 }
 
 #[test]
 fn test_missing_required_url() {
-    // clap allows missing positional arguments, so this succeeds with empty urls
     let result = Cli::try_parse_from(["smugglex"]);
     assert!(
         result.is_ok(),
@@ -478,24 +457,19 @@ fn test_missing_required_url() {
 
 #[test]
 fn test_invalid_header_format() {
-    // Headers without colon should be invalid
     let _result = Cli::try_parse_from(["smugglex", "http://example.com", "-H", "invalid-header"]);
-    // clap doesn't validate header format, so this might pass
-    // Test for duplicate short flags or other clap errors
     let result = Cli::try_parse_from(["smugglex", "http://example.com", "-t", "10", "-t", "20"]);
     assert!(result.is_err(), "Duplicate timeout flags should be invalid");
 }
 
 #[test]
 fn test_invalid_output_file_path() {
-    // Invalid paths might not be caught by clap, but we can test
     let cli = Cli::parse_from([
         "smugglex",
         "http://example.com",
         "-o",
         "/invalid/path/that/does/not/exist.json",
     ]);
-    // This will succeed, as clap doesn't validate file paths
     assert_eq!(
         cli.output,
         Some("/invalid/path/that/does/not/exist.json".to_string())
@@ -504,14 +478,12 @@ fn test_invalid_output_file_path() {
 
 #[test]
 fn test_invalid_vhost_format() {
-    // Invalid hostname might not be validated
     let cli = Cli::parse_from(["smugglex", "http://example.com", "--vhost", ""]);
     assert_eq!(cli.vhost, Some("".to_string()));
 }
 
 #[test]
 fn test_invalid_checks_format() {
-    // Invalid check names might not be validated
     let cli = Cli::parse_from(["smugglex", "http://example.com", "-c", "invalid-check"]);
     assert_eq!(cli.checks, Some("invalid-check".to_string()));
 }
