@@ -168,18 +168,11 @@ pub fn init_tls_config(insecure: bool, ca_cert: Option<&Path>) -> Result<()> {
         );
     }
 
-    // Resolve the trust policy once (reading/parsing `--cacert` a single time),
-    // then build both protocol configs from the same shared material.
     let trust = resolve_trust(insecure, ca_cert)?;
     let http1 = build_config(&trust, false);
     let http2 = build_config(&trust, true);
 
-    // Commit both slots, surfacing a conflict from either. A conflict can only
-    // arise if a getter's `get_or_init` fallback already seeded a slot before
-    // init ran — i.e. init was called after the config was first used,
-    // violating the "init before any request" contract. Failing loudly there
-    // beats silently running with mismatched HTTP/1.1 and HTTP/2 trust policies
-    // (the two slots are independent `OnceLock`s, so they must be kept in sync).
+    // Initialize before either getter caches its default trust policy.
     TLS_CONFIG
         .set(http1)
         .map_err(|_| SmugglexError::Tls("TLS config already initialized".to_string()))?;
@@ -357,9 +350,7 @@ async fn get_stream_via_proxy(
 ) -> Result<Box<dyn ReadWrite + Unpin + Send>> {
     let proxy = Url::parse(proxy_url)
         .map_err(|e| SmugglexError::Io(format!("invalid proxy URL: {}", e)))?;
-    // Only HTTP CONNECT proxies are implemented; guard here too so a library
-    // caller that set the proxy directly can't tunnel through an unsupported
-    // scheme (e.g. socks5) and get a confusing connection failure.
+    // Validate again here for library callers that bypass CLI validation.
     if !matches!(proxy.scheme(), "http" | "https") {
         return Err(SmugglexError::InvalidInput(format!(
             "unsupported proxy scheme '{}'; only HTTP and HTTPS proxies are supported (SOCKS is not implemented)",
@@ -386,14 +377,12 @@ async fn get_stream_via_proxy(
         Box::new(tcp)
     };
 
-    // Send CONNECT request to establish tunnel
     let target_authority = socket_address(host, port);
     let connect_req =
         format!("CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n\r\n");
     transport.write_all(connect_req.as_bytes()).await?;
 
-    // Read only through the header terminator. This both bounds the response
-    // and leaves any bytes already sent for the tunneled protocol untouched.
+    // Stop at the CONNECT header terminator to leave tunneled bytes unread.
     let response = read_connect_response(&mut *transport).await?;
     let status_line = response.lines().next().unwrap_or_default();
     if !connect_reply_ok(status_line) {
@@ -403,7 +392,6 @@ async fn get_stream_via_proxy(
         )));
     }
 
-    // Now we have a tunnel; do TLS handshake if needed
     if use_tls {
         let connector = TlsConnector::from(Arc::clone(get_tls_config()));
         let domain = server_name(host)?;
@@ -433,7 +421,6 @@ fn detect_framing(header_block: &[u8]) -> BodyFraming {
     let mut content_length: Option<usize> = None;
     let mut invalid_content_length = false;
     let mut last_transfer_coding_is_chunked = None;
-    // skip(1) drops the status line; the rest are header fields.
     for line in head.lines().skip(1) {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim();
@@ -489,7 +476,6 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn chunked_body_end(body: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     loop {
-        // Locate the CRLF that ends the chunk-size line.
         let rel = find_subsequence(&body[i..], b"\r\n")?; // size line not fully received
         let line_end = i + rel; // index of the '\r' ending the size line
         // Chunk size is hex, optionally followed by ';'-delimited extensions.
@@ -506,10 +492,7 @@ fn chunked_body_end(body: &[u8]) -> Option<usize> {
             // section has arrived (zero or more trailer headers in between).
             return find_subsequence(&body[line_end..], b"\r\n\r\n").map(|p| line_end + p + 4);
         }
-        // Skip the CRLF after the size line, the chunk data, and its trailing
-        // CRLF. Use fully-checked arithmetic so a hostile server advertising a
-        // near-usize::MAX chunk size cannot overflow (which would panic in debug
-        // builds); such a chunk simply reads as "not yet complete".
+        // Treat an overflowing chunk offset as incomplete framing.
         let data_start = line_end.checked_add(2)?;
         let data_end = data_start.checked_add(size)?;
         let next = data_end.checked_add(2)?;
@@ -629,9 +612,7 @@ async fn read_one_framed_for<S: AsyncRead + Unpin + ?Sized>(
             };
         }
         carry.extend_from_slice(&tmp[..n]);
-        // A single read can contain both the end of a valid response and bytes
-        // for the next response. Check framing once more before enforcing the
-        // cap so those surplus bytes remain queued in `carry`.
+        // Check the response boundary before applying the cap so later bytes stay in `carry`.
         if let Some(end) = response_complete_len_for(carry, head_request) {
             if end > MAX_RESPONSE_BYTES {
                 return Err(SmugglexError::HttpRequest(format!(
@@ -642,9 +623,7 @@ async fn read_one_framed_for<S: AsyncRead + Unpin + ?Sized>(
             let response = carry.drain(..end).collect();
             return Ok(Some(response));
         }
-        // A truncated response is not a complete response. Returning it as one
-        // would leave the unread tail on the socket and make the next pipelined
-        // read start in the middle of the same message.
+        // A truncated response would leave the next read in the middle of the same message.
         if carry.len() > MAX_RESPONSE_BYTES {
             return Err(SmugglexError::HttpRequest(format!(
                 "HTTP response exceeds the {} byte limit",
@@ -1065,10 +1044,7 @@ b7gsdI1uCJNQ7DVc6fBAO6R+RC2GY54m3FBDTgIhAN4e51Gx9T9E3Z6zytX8bLCr\n\
 kJ8CRz+khnaPy0Io4PLR\n\
 -----END CERTIFICATE-----\n";
 
-    // Issue #114: the --insecure verifier must advertise the *provider's* full
-    // scheme set. rustls filters the server's CertificateVerify against this
-    // list before our accept-anything verifier is consulted, so any missing
-    // scheme (e.g. ECDSA P-521) makes such a server unreachable even with -k.
+    // Issue #114: rustls filters signature schemes before invoking the verifier.
     #[test]
     fn permit_any_cert_advertises_provider_schemes_including_p521() {
         use rustls::SignatureScheme;
@@ -1081,12 +1057,11 @@ kJ8CRz+khnaPy0Io4PLR\n\
             !schemes.is_empty(),
             "verifier must advertise the provider's schemes, not an empty list"
         );
-        // P-521 was missing from the old hardcoded list — the core of the bug.
+        // P-521 was missing from the hardcoded scheme list.
         assert!(
             schemes.contains(&SignatureScheme::ECDSA_NISTP521_SHA512),
             "P-521 must be advertised so --insecure can reach P-521 servers"
         );
-        // Regression guard: previously-advertised schemes must remain.
         assert!(schemes.contains(&SignatureScheme::ECDSA_NISTP256_SHA256));
         assert!(schemes.contains(&SignatureScheme::ED25519));
     }
@@ -1110,21 +1085,15 @@ kJ8CRz+khnaPy0Io4PLR\n\
         assert_eq!(insecure_h2.alpn_protocols, vec![b"h2".to_vec()]);
     }
 
-    // Issue #115 (review follow-up): the trust policy is resolved once and both
-    // protocol configs are built from that single shared `Trust`, so the
-    // `--cacert` file is read and parsed exactly once instead of per protocol.
     #[test]
     fn resolve_trust_resolves_once_and_feeds_both_configs() {
         use std::io::Write;
 
-        // --insecure => accept-any, no roots touched.
         assert!(matches!(
             resolve_trust(true, None).unwrap(),
             Trust::AcceptAny
         ));
 
-        // --cacert => a single resolved root store carrying the custom CA on top
-        // of the webpki baseline, reusable for both the h1 and h2 configs.
         let dir = std::env::temp_dir();
         let good = dir.join(format!("smugglex_trust_ca_{}.pem", std::process::id()));
         std::fs::File::create(&good)
@@ -1138,7 +1107,6 @@ kJ8CRz+khnaPy0Io4PLR\n\
             Trust::Roots(roots) => assert_eq!(roots.len(), baseline + 1),
             Trust::AcceptAny => panic!("expected Roots for --cacert"),
         }
-        // The one resolved policy builds both protocol configs.
         assert!(build_config(&trust, false).alpn_protocols.is_empty());
         assert_eq!(
             build_config(&trust, true).alpn_protocols,
@@ -1146,9 +1114,6 @@ kJ8CRz+khnaPy0Io4PLR\n\
         );
     }
 
-    // Issue #116: CA PEM parsing now goes through rustls-pki-types instead of the
-    // archived rustls-pemfile crate. Cover the success path plus the two error
-    // paths (missing file -> Io, no certs -> Tls).
     #[test]
     fn load_ca_roots_parses_pem_and_reports_errors() {
         use std::io::Write;
@@ -1156,7 +1121,6 @@ kJ8CRz+khnaPy0Io4PLR\n\
         let dir = std::env::temp_dir();
         let pid = std::process::id();
 
-        // A valid cert is added on top of the webpki baseline.
         let baseline = webpki_root_store().len();
         let good = dir.join(format!("smugglex_ca_good_{pid}.pem"));
         std::fs::File::create(&good)
@@ -1171,20 +1135,16 @@ kJ8CRz+khnaPy0Io4PLR\n\
         );
         let _ = std::fs::remove_file(&good);
 
-        // An empty PEM file yields a clear Tls "no certificates" error.
         let empty = dir.join(format!("smugglex_ca_empty_{pid}.pem"));
         std::fs::File::create(&empty).unwrap();
         assert!(matches!(load_ca_roots(&empty), Err(SmugglexError::Tls(_))));
         let _ = std::fs::remove_file(&empty);
 
-        // A missing file surfaces an Io error, distinct from a parse failure.
         let missing = dir.join(format!("smugglex_ca_missing_{pid}.pem"));
         let _ = std::fs::remove_file(&missing);
         assert!(matches!(load_ca_roots(&missing), Err(SmugglexError::Io(_))));
     }
 
-    // Issue #115 (item 3): the getters must not panic when init was skipped;
-    // they lazily fall back to a default config.
     #[test]
     fn tls_config_getters_fall_back_without_init() {
         assert!(
@@ -1200,16 +1160,13 @@ kJ8CRz+khnaPy0Io4PLR\n\
 
     #[test]
     fn server_name_handles_bracketed_ipv6_and_hostnames() {
-        // The whole point of the helper: rustls rejects a *bracketed* IPv6
-        // literal, so an IPv6 HTTPS target used to fail the handshake. Stripping
-        // the brackets yields a valid IP ServerName.
+        // rustls requires an unbracketed IP literal for `ServerName`.
         assert!(
             ServerName::try_from("[::1]".to_string()).is_err(),
             "bracketed IPv6 must be invalid as a raw ServerName — the bug this fixes"
         );
         assert!(server_name("[::1]").is_ok());
         assert!(server_name("[fe80::1]").is_ok());
-        // Bare IP and ordinary hostnames pass through unchanged.
         assert!(server_name("::1").is_ok());
         assert!(server_name("127.0.0.1").is_ok());
         assert!(server_name("example.com").is_ok());
@@ -1242,7 +1199,6 @@ kJ8CRz+khnaPy0Io4PLR\n\
             !credential_error.contains("alice") && !credential_error.contains("secret"),
             "proxy validation errors must not expose URL credentials"
         );
-        // Malformed URL and missing host are rejected too.
         assert!(matches!(
             validate_proxy_url("not a url"),
             Err(SmugglexError::InvalidInput(_))
@@ -1460,7 +1416,6 @@ kJ8CRz+khnaPy0Io4PLR\n\
     fn response_complete_len_content_length() {
         let buf = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nAB";
         assert_eq!(response_complete_len(buf), Some(buf.len()));
-        // One byte short of the declared body -> not yet complete.
         let short = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nA";
         assert_eq!(response_complete_len(short), None);
     }

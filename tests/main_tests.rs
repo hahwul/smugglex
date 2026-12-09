@@ -145,7 +145,6 @@ async fn test_vhost_header_override() {
     let url_host = "192.168.1.1";
     let vhost: Option<&str> = Some("example.com");
 
-    // Test that vhost takes precedence over url_host
     fn resolve_host<'a>(vhost: Option<&'a str>, default: &'a str) -> &'a str {
         vhost.unwrap_or(default)
     }
@@ -158,7 +157,6 @@ async fn test_vhost_header_default() {
     let url_host = "192.168.1.1";
     let vhost: Option<&str> = None;
 
-    // Test that url_host is used when vhost is None
     fn resolve_host<'a>(vhost: Option<&'a str>, default: &'a str) -> &'a str {
         vhost.unwrap_or(default)
     }
@@ -243,14 +241,11 @@ async fn test_output_file_creation() {
     let mut file = fs::File::create(&output_file).unwrap();
     file.write_all(json_output.as_bytes()).unwrap();
 
-    // Verify file exists
     assert!(output_file.exists());
 
-    // Verify content
     let content = fs::read_to_string(&output_file).unwrap();
     assert!(content.contains("http://example.com"));
 
-    // Cleanup
     let _ = fs::remove_file(output_file);
 }
 
@@ -313,11 +308,9 @@ async fn test_exit_first_mode_logic() {
     let mut found_vulnerability = false;
     let exit_first = true;
 
-    // First check - not vulnerable
     let should_run_check = !(exit_first && found_vulnerability);
     assert!(should_run_check);
 
-    // Second check - found vulnerability
     found_vulnerability = true;
     let should_run_check = !(exit_first && found_vulnerability);
     assert!(!should_run_check);
@@ -328,11 +321,9 @@ async fn test_exit_first_disabled_continues() {
     let mut found_vulnerability = false;
     let exit_first = false;
 
-    // First check
     let should_run_check = !(exit_first && found_vulnerability);
     assert!(should_run_check);
 
-    // Second check - found vulnerability but exit_first is false
     found_vulnerability = true;
     let should_run_check = !(exit_first && found_vulnerability);
     assert!(should_run_check); // Should continue
@@ -389,7 +380,6 @@ async fn test_multiple_urls_processing_logic() {
 async fn test_empty_urls_handling() {
     let urls: Vec<String> = vec![];
 
-    // Should exit early when empty
     assert!(urls.is_empty());
 }
 
@@ -511,7 +501,6 @@ async fn test_verbose_flag_behavior() {
     let verbose_true = true;
     let verbose_false = false;
 
-    // Test verbose flag values
     assert!(verbose_true);
     assert!(!verbose_false);
 }
@@ -520,12 +509,10 @@ async fn test_verbose_flag_behavior() {
 async fn test_all_check_types_selection() {
     let check_types = vec!["cl-te", "te-cl", "te-te", "h2c", "h2"];
 
-    // Test individual check selection
     for check_type in &check_types {
         assert!(check_types.contains(check_type));
     }
 
-    // Test all checks are included by default
     assert_eq!(check_types.len(), 5);
 }
 
@@ -601,7 +588,6 @@ async fn test_payload_export_path_creation() {
 
     assert!(result.is_ok());
 
-    // Cleanup
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 

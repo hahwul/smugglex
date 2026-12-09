@@ -160,9 +160,7 @@ fn decide_exploit_action(
 async fn main() -> Result<()> {
     let mut cli = Cli::parse();
 
-    // Select machine mode before handling any early-exit path. Clap's built-in
-    // help path is intentionally disabled in Cli, so both help and version
-    // can honor the same JSON stdout contract as scans and input errors.
+    // Handle help and version after selecting the output mode so they honor the JSON contract.
     if cli.effective_format().is_json() {
         set_machine(true);
     }
@@ -179,8 +177,6 @@ async fn main() -> Result<()> {
     }
 
     if cli.version {
-        // Keep stdout a single JSON document in machine mode; a bare text line
-        // would break a JSON consumer that also passes -v/--version.
         if is_machine() {
             println!(
                 "{}",
@@ -192,9 +188,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Validate --proxy up front so an unsupported scheme (e.g. socks5) or a
-    // malformed URL fails immediately with a clear message, rather than failing
-    // per target once scanning starts.
+    // Validate the proxy once so a configuration error is reported before any target runs.
     if let Some(ref proxy) = cli.proxy
         && let Err(e) = http::validate_proxy_url(proxy)
     {
@@ -206,7 +200,6 @@ async fn main() -> Result<()> {
         Ok(urls) => urls,
         Err(e) => {
             emit_input_error(&cli, &e.to_string());
-            // Usage/input error → exit 2 (common convention for CLI tools)
             std::process::exit(2);
         }
     };
@@ -222,7 +215,6 @@ async fn main() -> Result<()> {
     }
     if urls.is_empty() {
         emit_input_error(&cli, "No valid URLs provided");
-        // Usage/input error → exit 2 (common convention for CLI tools)
         std::process::exit(2);
     }
 
@@ -250,7 +242,6 @@ async fn main() -> Result<()> {
                     smugglex::cli::KNOWN_CHECK_NAMES.join(", "),
                 ),
             );
-            // Usage/input error → exit 2
             std::process::exit(2);
         }
     }
@@ -305,8 +296,7 @@ async fn main() -> Result<()> {
         std::process::exit(2);
     }
 
-    // Initialize TLS config only after all CLI and input validation succeeds,
-    // while still keeping it before any network request.
+    // Keep CLI usage errors independent of TLS setup.
     if let Err(e) = http::init_tls_config(
         cli.insecure,
         cli.cacert.as_deref().map(std::path::Path::new),
@@ -315,13 +305,10 @@ async fn main() -> Result<()> {
         std::process::exit(2);
     }
 
-    // Collect outcomes from all targets. This enables:
-    // - Clean single JSON document for batch scans (critical for AI / jq / scripts)
-    // - Correct exit code (0 = clean, 1 = vulnerable found)
+    // Collect every target outcome for the batch report and final exit code.
     let mut outcomes: Vec<ScanOutcome> = Vec::with_capacity(urls.len());
 
     if cli.concurrency > 1 {
-        // Concurrent processing in chunks (preserves previous backpressure behavior)
         for chunk in urls.chunks(cli.concurrency) {
             let mut handles = Vec::new();
             for target_url in chunk {
@@ -357,12 +344,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Compute overall vulnerability status for exit code
     let any_vulnerable = outcomes.iter().any(|o| o.is_vulnerable());
     let any_failures = outcomes.iter().any(outcome_is_failure);
 
-    // Convert outcomes to ScanResults (synthesize a minimal entry for failures
-    // so every requested target appears in the output).
+    // Include failed targets in the report by synthesizing their result entries.
     let scan_results: Vec<ScanResults> = outcomes
         .into_iter()
         .map(|o| match o {
@@ -378,9 +363,7 @@ async fn main() -> Result<()> {
         })
         .collect();
 
-    // Emit results. Track whether writing the -o file failed so a silent write
-    // error (disk full, unwritable path) is surfaced in the exit code rather
-    // than leaving a scripted caller believing the report was saved.
+    // Report write failures in the exit code so scripts can tell whether the report was saved.
     let json_mode = cli.effective_format().is_json();
     let mut output_write_failed = false;
     if json_mode {
@@ -397,12 +380,7 @@ async fn main() -> Result<()> {
             );
         }
     } else {
-        // Plain text mode: the per-target human output was already printed
-        // inside scan_one_target. Any `-o` file, though, is written here — once,
-        // after all targets — so a multi-target run no longer overwrites the
-        // file with only the last target's results. A single target keeps the
-        // flat ScanResults shape for backward compatibility; multiple targets
-        // get the same batch envelope as JSON mode.
+        // Write once after all targets. Keep the flat result for a single target for compatibility.
         if let Some(ref output_file) = cli.output {
             let write_result = match scan_results.as_slice() {
                 [single] => save_scan_results_to_file(single, output_file),
@@ -421,12 +399,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Final timing is intentionally omitted in machine mode to keep stdout pure.
-    // In plain mode the per-target "scan completed in" messages were already emitted by the old path.
-
-    // A confirmed vulnerability is the primary signal, so it keeps priority for
-    // the exit code. Otherwise a target-level failure or a failed -o write is an
-    // operational problem → exit 2.
+    // A confirmed finding takes precedence over target and report errors in the exit code.
     if any_vulnerable {
         std::process::exit(1);
     }
@@ -486,8 +459,7 @@ fn apply_raw_request(cli: &mut Cli) -> Result<String> {
     })?;
     let raw = parse_raw_request(&content)?;
 
-    // Connection target only (scheme/host/port). The request-target is applied
-    // separately and verbatim via cli.raw_target so its exact bytes survive.
+    // Keep the captured request-target separate so URL parsing cannot normalize it.
     let connect_url = raw.connect_url(&cli.raw_request_proto);
 
     // The captured body is intentionally discarded (the payloads craft their own);
@@ -499,8 +471,6 @@ fn apply_raw_request(cli: &mut Cli) -> Result<String> {
         );
     }
 
-    // The captured request's method wins, so warn if the user also passed an
-    // explicit --method (anything other than the default) that we're discarding.
     let user_set_method = cli.method != smugglex::cli::DEFAULT_METHOD;
     if user_set_method && cli.method != raw.method && !is_machine() {
         log(
@@ -512,13 +482,10 @@ fn apply_raw_request(cli: &mut Cli) -> Result<String> {
         );
     }
 
-    // Feed the captured request into the same fields the payload builders read.
     cli.method = raw.method;
-    // Merge headers additively: captured headers first, then any user-supplied -H,
-    // so an explicit -H (e.g. a collaborator marker) is never silently dropped.
+    // Append explicit headers after captured headers so both values survive if names overlap.
     let user_headers = std::mem::take(&mut cli.headers);
     cli.headers = merge_headers(raw.headers, &user_headers);
-    // Apply the request-target verbatim downstream (no URL normalization).
     cli.raw_target = Some(raw.target);
     // Preserve the exact Host header (including any :port) unless --vhost was set explicitly.
     if cli.vhost.is_none() {
@@ -544,10 +511,7 @@ fn resolve_urls(cli: &mut Cli) -> Result<Vec<String>> {
     } else if !io::stdin().is_terminal() {
         collect_url_lines(io::stdin().lock().lines())
     } else {
-        // An interactive invocation without a target is still a usage error.
-        // Returning an empty list lets the caller emit the selected-format
-        // input error and use exit code 2 instead of terminating through the
-        // help path with exit code 0.
+        // Let the caller report a missing target in the selected format with exit code 2.
         Ok(Vec::new())
     }
 }
@@ -598,11 +562,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         Err(e) => return scan_failure(format!("URL parse error: {}", e)),
     };
 
-    // Only http/https are meaningful for an HTTP request-smuggling scanner. Any
-    // other scheme that happens to carry a known default port (ftp://, ws://,
-    // gopher://, …) would otherwise be silently treated as plaintext HTTP on that
-    // port (use_tls keys solely off "https"), scanning the wrong service. Reject
-    // it as an input error instead of connecting somewhere the user didn't mean.
+    // Reject non-HTTP schemes before their default ports can be used for an HTTP connection.
     match url.scheme() {
         "http" | "https" => {}
         other => {
@@ -620,11 +580,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         Some(p) => p,
         None => return scan_failure("Invalid port in URL".to_string()),
     };
-    // Preserve any query string so raw-request templates (and normal URLs) keep
-    // their full request-target, not just the path. A --raw-request capture carries
-    // its literal request-target in cli.raw_target so the exact bytes (dot-segments,
-    // `#`, matrix params) bypass the URL normalization the synthetic connect URL went
-    // through.
+    // Use the captured request-target verbatim. For normal URLs, keep the path and query.
     let path_with_query;
     let path = if let Some(ref raw_target) = cli.raw_target {
         raw_target.as_str()
@@ -637,11 +593,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
     let use_tls = url.scheme() == "https";
     let host_header = cli.vhost.as_deref().unwrap_or(host);
 
-    // What we report to the user/agent (logs, JSON `target`, output filenames).
-    // For a --raw-request capture, `target_url` is only the root-path connect URL,
-    // so reports would otherwise hide the actual endpoint; rebuild it from the
-    // literal request-target by concatenation (no URL re-parse, so the exact bytes
-    // survive). Normal URLs report `target_url` unchanged.
+    // Show the captured endpoint in reports while preserving its literal request-target.
     let display_target_owned;
     let display_target: &str = if cli.raw_target.is_some() {
         display_target_owned = format!("{}://{}:{}{}", url.scheme(), host, port, path);
@@ -650,7 +602,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         target_url
     };
 
-    // Human logs only in plain mode
     if !is_machine() {
         log(LogLevel::Info, &format!("start scan to {}", display_target));
     }
@@ -685,10 +636,8 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         Vec::new()
     };
 
-    // Progress bar is hidden in machine mode or when verbose (old behavior)
     let pb = setup_progress_bar(cli.verbose || is_machine());
 
-    // Fingerprinting pre-step
     let mut fingerprint_info: Option<FingerprintInfo> = None;
     let mut suggested_order: Option<Vec<&str>> = None;
 
@@ -749,8 +698,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         ),
         ("te-cl", get_te_cl_payloads),
         ("te-te", get_te_te_payloads),
-        // h2c/h2/cl-edge are pure ASCII and still return `Vec<String>`; these
-        // non-capturing closures adapt them to the table's byte signature.
         ("h2c", |p, h, m, c, k| {
             strings_to_bytes(get_h2c_payloads(p, h, m, c, k))
         }),
@@ -782,10 +729,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
 
     let mut results = Vec::new();
     let mut found_vulnerability = false;
-    // Whether at least one check actually reached the target (established a
-    // baseline / got an HTTP/2 response). If every check failed to connect, the
-    // target is unreachable — a distinct outcome from a genuinely clean scan,
-    // which we must not silently report as "0 vulnerabilities" with exit 0.
+    // Track whether any check reached the target so an unreachable host is reported as an error.
     let mut any_check_reachable = false;
 
     // The real-HTTP/2 downgrade check (H2.CL / H2.TE) speaks ALPN h2, so it only
@@ -904,7 +848,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                 pb.inc(1);
             }
             Err(e) => {
-                // Record as diagnostic but continue with other checks
                 if !is_machine() {
                     log(
                         LogLevel::Warning,
@@ -1100,12 +1043,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         pb.inc(1);
     }
 
-    // If the requested checks resolved to nothing runnable for this target, the
-    // scan tested nothing — it must NOT be reported as a clean exit-0 result. The
-    // canonical trigger is `--checks h2-downgrade` against an http:// target: the
-    // name is valid (so the up-front validation passes) but h2-downgrade needs
-    // ALPN h2 over TLS, leaving zero runnable checks. Surfacing it as an error
-    // makes the JSON output and exit code distinguish "0 checks run" from "clean".
+    // A valid check selection can resolve to no runnable checks, such as an HTTPS-only check on HTTP.
     let no_runnable_checks = total_checks == 0;
     if no_runnable_checks && !is_machine() {
         log(
@@ -1116,9 +1054,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         );
     }
 
-    // If checks were attempted but none reached the target, it is unreachable
-    // (host down, connection refused, TLS failure) rather than clean. Record it
-    // so the scan is not misreported as a clean exit-0 result.
     let target_unreachable = total_checks > 0 && !any_check_reachable;
     if target_unreachable && !is_machine() {
         log(
@@ -1131,7 +1066,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         pb.finish_and_clear();
     }
 
-    // In machine mode we never call log_scan_results here — the caller will emit one clean JSON document.
     if !is_machine() {
         log_scan_results(
             &results,
@@ -1184,11 +1118,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         }
     }
 
-    // File output (-o) is written once by the caller after every target has
-    // been scanned, so multi-target plain-mode runs no longer overwrite each
-    // other (each `scan_one_target` used to clobber the shared file with only
-    // its own results). The caller has the full ScanResults via the outcome.
-
     let duration = start_time.elapsed();
     if !is_machine() {
         log(
@@ -1197,10 +1126,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         );
     }
 
-    // Build the structured result for the outcome (always produced, used for JSON batch or exit code).
-    // An unreachable target carries an `error` so it is distinguishable from a
-    // clean scan in both the JSON output and the process exit code, while still
-    // preserving the per-check CHECK_FAILED diagnostics in `checks`.
+    // Keep per-check diagnostics even when the target as a whole was unreachable.
     let scan_results = ScanResults {
         target: display_target.to_string(),
         method: cli.method.clone(),
@@ -1275,8 +1201,6 @@ async fn run_exploits(params: &ExploitParams<'_>) -> Result<()> {
                     None => continue,
                 };
 
-                // Parse target ports, surfacing any invalid tokens instead of
-                // silently dropping them (e.g. a typo'd `--exploit-ports 22,htt,80`).
                 let (localhost_ports, invalid_ports) = parse_exploit_ports(params.ports_str);
                 if !invalid_ports.is_empty() {
                     log(
@@ -1308,7 +1232,6 @@ async fn run_exploits(params: &ExploitParams<'_>) -> Result<()> {
                     );
                 }
 
-                // Run localhost access test
                 let localhost_params = LocalhostAccessParams {
                     host: params.host,
                     port: params.port,
@@ -1342,7 +1265,6 @@ async fn run_exploits(params: &ExploitParams<'_>) -> Result<()> {
                     None => continue,
                 };
 
-                // Get paths to fuzz
                 let fuzz_paths = match get_fuzz_paths(params.wordlist_path) {
                     Ok(paths) => paths,
                     Err(e) => {
@@ -1362,7 +1284,6 @@ async fn run_exploits(params: &ExploitParams<'_>) -> Result<()> {
                     );
                 }
 
-                // Run path fuzz test
                 let path_fuzz_params = PathFuzzParams {
                     host: params.host,
                     port: params.port,
@@ -1509,8 +1430,6 @@ mod tests {
 
     #[test]
     fn interpret_line_escapes_expands_crlf_before_lf() {
-        // A literal \r\n becomes a real CRLF (not split into \r + LF), and a
-        // bare \n becomes a lone LF.
         assert_eq!(
             interpret_line_escapes("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"),
             "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -1555,9 +1474,7 @@ mod tests {
         assert_eq!(valid, vec![22, 80, 443, 8080]);
         // "http" is non-numeric; "99999" overflows u16 — both reported, not dropped.
         assert_eq!(invalid, vec!["http".to_string(), "99999".to_string()]);
-        // All-valid input yields no invalid tokens.
         assert_eq!(parse_exploit_ports("22,443").1, Vec::<String>::new());
-        // Empty/whitespace input yields nothing at all.
         assert_eq!(parse_exploit_ports("  , ,").0, Vec::<u16>::new());
     }
 
@@ -1573,8 +1490,7 @@ mod tests {
             decide_exploit_action("localhost-access", false, false),
             SkipNoDetection
         );
-        // JSON/machine mode always skips with a message — including the case that
-        // previously fell through every branch: a direct exploit, no detection.
+        // Machine mode reports the skip even for a direct exploit with no detection.
         assert_eq!(
             decide_exploit_action("reveal", false, true),
             SkipMachineMode
@@ -1587,7 +1503,6 @@ mod tests {
 
     #[test]
     fn outcome_is_failure_classifies_unreachable_success_and_hard_failure() {
-        // Hard failure → failure.
         assert!(outcome_is_failure(&ScanOutcome::Failure {
             target: "http://x".to_string(),
             error: "URL parse error".to_string(),
@@ -1597,7 +1512,6 @@ mod tests {
             scan_results: scan_results_with_error(Some("target unreachable")),
             found_vulnerability: false,
         }));
-        // Clean success → not a failure (exit 0).
         assert!(!outcome_is_failure(&ScanOutcome::Success {
             scan_results: scan_results_with_error(None),
             found_vulnerability: false,

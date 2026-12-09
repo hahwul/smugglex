@@ -127,8 +127,7 @@ impl ResponseHeaderFingerprint {
         for line in head.lines() {
             if let Some((name, value)) = line.split_once(':') {
                 let name = name.trim();
-                // Only allocate the lowercased value for the three headers we
-                // track, instead of lowercasing every header's name and value.
+                // Lowercase values only for the headers we track.
                 if name.eq_ignore_ascii_case("content-type") {
                     fp.content_type = Some(value.trim().to_ascii_lowercase());
                 } else if name.eq_ignore_ascii_case("server") {

@@ -70,8 +70,7 @@ pub async fn fetch_cookies_with_authority(
 fn parse_set_cookies(response: &str) -> Vec<String> {
     let mut cookies = Vec::new();
     for line in response.lines() {
-        // The first blank line terminates the header section; everything after
-        // it is the response body and must not be scanned for headers.
+        // Stop at the first blank line so body text is never treated as headers.
         if line.trim().is_empty() {
             break;
         }
@@ -79,7 +78,6 @@ fn parse_set_cookies(response: &str) -> Vec<String> {
             && line.as_bytes()[..11].eq_ignore_ascii_case(b"set-cookie:")
             && let Some((_, cookie_value)) = line.split_once(':')
         {
-            // Extract just the cookie name=value, stop at semicolon
             let cookie_part = cookie_value
                 .trim()
                 .split(';')
@@ -124,10 +122,8 @@ pub fn export_payload(
     payload: &[u8],
     use_tls: bool,
 ) -> Result<String> {
-    // Create export directory if it doesn't exist
     fs::create_dir_all(export_dir)?;
 
-    // Sanitize hostname for filename
     let sanitized_host = sanitize_hostname(host);
     let protocol = if use_tls { "https" } else { "http" };
 
@@ -205,7 +201,6 @@ pub fn log(level: LogLevel, message: &str) {
         // to avoid polluting JSON consumers.
         match level {
             LogLevel::Info => {
-                // Should not reach here (early return above), but be defensive.
                 eprintln!("{} {}", time, message);
             }
             _ => {
@@ -246,8 +241,6 @@ mod tests {
 
     #[test]
     fn parse_set_cookies_stops_at_body_boundary() {
-        // A body line that merely looks like a Set-Cookie header must NOT be
-        // harvested — parsing stops at the first blank line.
         let response = "HTTP/1.1 200 OK\r\n\
                         Set-Cookie: real=1\r\n\
                         \r\n\
@@ -263,13 +256,11 @@ mod tests {
         assert_eq!(sanitize_hostname("[fe80::1]:8080"), "_fe80__1__8080");
         // Windows-illegal characters are all mapped to '_'.
         assert_eq!(sanitize_hostname("a<b>c\"d|e?f*g"), "a_b_c_d_e_f_g");
-        // Allowed characters (alphanumerics, '-', '_') pass through unchanged.
         assert_eq!(sanitize_hostname("my-host_1"), "my-host_1");
     }
 
     #[test]
     fn parse_set_cookies_ignores_empty_values() {
-        // `Set-Cookie:` with no value contributes nothing.
         let response = "HTTP/1.1 200 OK\r\nSet-Cookie:\r\nSet-Cookie:   \r\n\r\n";
         assert!(parse_set_cookies(response).is_empty());
     }

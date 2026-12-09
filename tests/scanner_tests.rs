@@ -113,7 +113,6 @@ fn test_timing_threshold_calculation() {
 
 #[test]
 fn test_timing_threshold_various_durations() {
-    // Table-driven test for different base durations
     let test_cases = vec![
         (100, 300),   // 100ms -> 300ms threshold
         (200, 600),   // 200ms -> 600ms threshold
@@ -181,7 +180,6 @@ fn test_timing_detection_logic_not_vulnerable_below_min_delay() {
     );
 }
 
-// Table-driven test for timing detection scenarios
 #[test]
 fn test_timing_detection_scenarios() {
     struct TestCase {
@@ -244,7 +242,6 @@ fn test_timing_detection_scenarios() {
 fn test_status_code_parsing_valid_http11() {
     let status_line = "HTTP/1.1 504 Gateway Timeout";
     let parts: Vec<&str> = status_line.split_whitespace().collect();
-    // "HTTP/1.1", "504", "Gateway", "Timeout" = 4 parts
     assert_eq!(parts.len(), 4, "Status line should have 4 parts");
     assert!(
         parts[0].starts_with("HTTP/1."),
@@ -263,7 +260,6 @@ fn test_status_code_parsing_valid_http2() {
     assert_eq!(status_code, Some(408), "Status code should be 408");
 }
 
-// Table-driven test for various status codes
 #[test]
 fn test_status_code_parsing_various_codes() {
     let test_cases = vec![
@@ -712,7 +708,6 @@ async fn test_run_checks_for_type_with_export_dir() {
     let check_result = result.unwrap();
     assert!(check_result.vulnerable);
 
-    // Clean up
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
@@ -949,8 +944,6 @@ async fn test_progress_bar_integration() {
     pb.set_message("Testing progress");
     pb.inc(1);
     pb.finish_and_clear();
-
-    // Progress bar created and used successfully
 }
 
 // ========== False Positive Reduction Tests ==========

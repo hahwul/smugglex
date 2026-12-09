@@ -68,7 +68,6 @@ fn test_check_result_creation_not_vulnerable() {
     assert_eq!(result.attack_duration_ms, None);
 }
 
-// Table-driven test for different check types
 #[test]
 fn test_check_result_all_check_types() {
     let check_types = vec!["CL.TE", "TE.CL", "TE.TE"];
@@ -88,7 +87,6 @@ fn test_check_result_all_check_types() {
     }
 }
 
-// Table-driven test for different HTTP status codes
 #[test]
 fn test_check_result_various_status_codes() {
     let status_codes = vec![
@@ -120,7 +118,6 @@ fn test_check_result_various_status_codes() {
     }
 }
 
-// Edge case: Test with very long durations
 #[test]
 fn test_check_result_large_duration() {
     let result = create_test_check_result(
@@ -135,7 +132,6 @@ fn test_check_result_large_duration() {
     assert!(result.vulnerable);
 }
 
-// Edge case: Test with zero duration
 #[test]
 fn test_check_result_zero_duration() {
     let result = CheckResult {
@@ -157,7 +153,6 @@ fn test_check_result_zero_duration() {
     assert_eq!(result.attack_duration_ms, Some(0));
 }
 
-// Test with special characters in strings
 #[test]
 fn test_check_result_special_characters() {
     let result = CheckResult {
@@ -201,7 +196,6 @@ fn test_check_result_serialization_vulnerable() {
 
     let json = serde_json::to_string(&result).expect("Failed to serialize");
 
-    // Verify JSON contains expected fields
     assert!(json.contains("\"check_type\":\"TE.TE\""));
     assert!(json.contains("\"vulnerable\":true"));
     assert!(json.contains("\"payload_index\":1"));
@@ -515,7 +509,6 @@ fn test_check_result_timeout_scenarios() {
 
 #[test]
 fn test_payload_stored_in_vulnerable_result() {
-    // Test that payload is properly stored when vulnerability is detected
     let payload_content =
         "POST / HTTP/1.1\r\nHost: test.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     let result = CheckResult {
@@ -540,7 +533,6 @@ fn test_payload_stored_in_vulnerable_result() {
 
 #[test]
 fn test_payload_is_none_for_non_vulnerable() {
-    // Test that non-vulnerable results don't store payloads
     let result = CheckResult {
         check_type: "TE.CL".to_string(),
         vulnerable: false,
@@ -562,7 +554,6 @@ fn test_payload_is_none_for_non_vulnerable() {
 
 #[test]
 fn test_payload_serialization_with_payload() {
-    // Test that payload field is properly serialized
     let result = CheckResult {
         check_type: "TE.TE".to_string(),
         vulnerable: true,
@@ -580,14 +571,12 @@ fn test_payload_serialization_with_payload() {
 
     let json = serde_json::to_string(&result).expect("Failed to serialize");
 
-    // Verify JSON contains payload field
     assert!(json.contains("\"payload\":"));
     assert!(json.contains("GET / HTTP/1.1"));
 }
 
 #[test]
 fn test_payload_serialization_without_payload() {
-    // Test that payload field is skipped when None
     let result = CheckResult {
         check_type: "CL.TE".to_string(),
         vulnerable: false,
@@ -605,9 +594,7 @@ fn test_payload_serialization_without_payload() {
 
     let json = serde_json::to_string(&result).expect("Failed to serialize");
 
-    // Verify JSON does NOT contain payload field when it's None
     assert!(!json.contains("\"payload\":"));
-    // Verify JSON does NOT contain confidence field when it's None
     assert!(!json.contains("\"confidence\":"));
 }
 
@@ -615,7 +602,6 @@ fn test_payload_serialization_without_payload() {
 
 #[test]
 fn test_confidence_serialization() {
-    // Test High
     let result = CheckResult {
         check_type: "CL.TE".to_string(),
         vulnerable: true,
@@ -633,7 +619,6 @@ fn test_confidence_serialization() {
     let json = serde_json::to_string(&result).expect("Failed to serialize");
     assert!(json.contains("\"confidence\":\"high\""));
 
-    // Test Medium
     let result = CheckResult {
         confidence: Some(Confidence::Medium),
         detection_signals: Vec::new(),
@@ -643,7 +628,6 @@ fn test_confidence_serialization() {
     let json = serde_json::to_string(&result).expect("Failed to serialize");
     assert!(json.contains("\"confidence\":\"medium\""));
 
-    // Test Low
     let result = CheckResult {
         confidence: Some(Confidence::Low),
         detection_signals: Vec::new(),
@@ -692,7 +676,6 @@ fn test_check_result_failed_constructor() {
 
 #[test]
 fn test_confidence_backward_compat_deserialization() {
-    // JSON without confidence field should deserialize with confidence: None
     let json = r#"{
         "check_type": "CL.TE",
         "vulnerable": true,

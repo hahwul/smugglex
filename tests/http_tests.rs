@@ -12,7 +12,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::{Duration, timeout};
 
-// Mock HTTP server for testing
 async fn mock_server(port: u16, response: &str) {
     let response = response.to_string();
     let listener = TcpListener::bind(format!("127.0.0.1:{}", port))
@@ -78,7 +77,6 @@ async fn test_send_request_with_timeout() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Use very short timeout
     let result = timeout(
         Duration::from_millis(500),
         send_request(
@@ -92,7 +90,6 @@ async fn test_send_request_with_timeout() {
     )
     .await;
 
-    // Should timeout
     assert!(result.is_err() || result.unwrap().is_err());
 }
 
@@ -111,7 +108,6 @@ async fn test_send_request_connection_refused() {
 
     assert!(result.is_err());
     let err = result.unwrap_err();
-    // Should be an Io error due to connection refused
     match err {
         smugglex::error::SmugglexError::Io(_) => {}
         _ => panic!("Expected Io error"),
@@ -120,7 +116,6 @@ async fn test_send_request_connection_refused() {
 
 #[tokio::test]
 async fn test_send_request_invalid_host() {
-    // Invalid hostname should fail
     let result = send_request(
         "invalid.host.name.that.does.not.exist",
         80,
@@ -142,8 +137,6 @@ async fn test_send_request_verbose_output() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Capture stdout to verify verbose output
-    // Note: In real implementation, you might use a testing framework that captures output
     let result = send_request(
         "127.0.0.1",
         port,
@@ -155,8 +148,6 @@ async fn test_send_request_verbose_output() {
     .await;
 
     assert!(result.is_ok());
-    // Verbose output would be printed to stdout, but we can't easily test that in unit tests
-    // In integration tests, we could capture stdout
 }
 
 #[tokio::test]
@@ -174,10 +165,6 @@ async fn test_send_request_with_custom_headers() {
     let (response, _) = result.unwrap();
     assert!(response.contains("HTTP/1.1 200 OK"));
 }
-
-// Note: HTTPS tests would require proper TLS certificate setup
-// For now, we skip full HTTPS testing in unit tests
-// Integration tests should cover HTTPS scenarios
 
 #[tokio::test]
 async fn test_send_request_large_response() {

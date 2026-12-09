@@ -298,12 +298,7 @@ async fn h2_probe(
 ) -> H2Outcome {
     let start = Instant::now();
 
-    // Connect (TCP + TLS) under its own slice of the budget. A connect that
-    // FAILS and a connect that HANGS are the same transport problem, so both map
-    // to a fast reset — never a stall. The old code folded the connect into the
-    // same timeout as the exchange, so a hanging connect (timeout) was
-    // classified as a stream stall — a false smuggling signal on hosts with
-    // intermittently slow/hanging connects, while a connect *error* was benign.
+    // Classify connection errors and connection timeouts as transport failures.
     let mut stream = match tokio::time::timeout(timeout, h2_connect(host, port)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(_)) | Err(_) => {
@@ -316,21 +311,8 @@ async fn h2_probe(
         }
     };
 
-    // Only a stall during the request/response exchange is the smuggling signal.
-    // The exchange gets the FULL `timeout` budget measured from AFTER the connect,
-    // and the reported `duration` is the exchange time alone — never
-    // connect+exchange. `stalled()` gates on duration >= 80% of `timeout`, so
-    // measuring the exchange against its own full budget is self-consistent: a
-    // genuine stall reads as ~timeout (true positive) regardless of how long the
-    // connect took, and a fast exchange after a slow connect reads as short (no
-    // false stall). A split budget would instead shrink the exchange window after
-    // a slow connect and drop real stalls.
-    //
-    // ponytail: worst-case one probe is connect(<=timeout) + exchange(<=timeout)
-    // ~= 2*timeout, but only when the connect itself is pathologically slow
-    // (seconds); healthy hosts connect in ms so the total stays ~timeout. Chosen
-    // over a shared budget because correctness (no false pos/neg) beats a tighter
-    // wall-clock bound here. Tighten with a dedicated connect cap if it matters.
+    // Measure the exchange separately so slow connections do not skew its duration.
+    // Each phase gets its own timeout, so the total can reach twice `timeout`.
     let exchange_start = Instant::now();
     let result = tokio::time::timeout(timeout, async {
         let mut out = Vec::new();
@@ -493,8 +475,6 @@ async fn read_response<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Res
         }
     }
 }
-
-// ----------------------------- detection -----------------------------------
 
 /// True when a probe stalled (no response and not a fast reset) for at least
 /// 80% of the timeout — i.e. the stream hung rather than being rejected.
@@ -891,11 +871,7 @@ mod tests {
 
     #[tokio::test]
     async fn hanging_connect_is_reset_not_stall() {
-        // Regression: a TLS handshake that never completes (a plain-TCP peer
-        // that accepts but never speaks) is a transport failure and must be a
-        // benign reset — NOT a stream stall, which would be a false smuggling
-        // signal. The old code folded the connect into the exchange timeout, so
-        // this hanging connect was misreported as a stall.
+        // A TCP peer that accepts without speaking TLS exercises the handshake timeout.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {

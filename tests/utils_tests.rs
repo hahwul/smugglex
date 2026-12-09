@@ -64,7 +64,6 @@ fn test_export_payload_sanitizes_hostname() {
     assert!(result.is_ok(), "export_payload should succeed");
     let filename = result.unwrap();
 
-    // Verify filename contains sanitized components
     assert!(
         filename.contains("sub_example_com_8080"),
         "Filename should sanitize dots and colons to underscores"
@@ -157,7 +156,6 @@ fn test_export_payload_with_https() {
 fn test_export_payload_multiple_files() {
     let temp_dir = create_test_dir("multiple");
 
-    // Export multiple payloads
     let result1 = export_payload(&temp_dir, "example.com", "CL.TE", 0, b"payload1", true);
     let result2 = export_payload(&temp_dir, "example.com", "CL.TE", 1, b"payload2", true);
     let result3 = export_payload(&temp_dir, "example.com", "TE.CL", 0, b"payload3", true);
@@ -170,7 +168,6 @@ fn test_export_payload_multiple_files() {
     let file2 = result2.unwrap();
     let file3 = result3.unwrap();
 
-    // Verify all files exist and are different
     assert!(Path::new(&file1).exists(), "First file should exist");
     assert!(Path::new(&file2).exists(), "Second file should exist");
     assert!(Path::new(&file3).exists(), "Third file should exist");
@@ -186,7 +183,6 @@ fn test_export_payload_creates_directory_if_not_exists() {
     let temp_dir = env::temp_dir().join("smugglex_test_new_dir");
     let temp_dir_str = temp_dir.to_str().unwrap();
 
-    // Ensure directory doesn't exist
     let _ = fs::remove_dir_all(temp_dir_str);
 
     let result = export_payload(temp_dir_str, "example.com", "CL.TE", 0, b"test", true);
@@ -232,16 +228,12 @@ fn test_parse_status_code_partial() {
 
 #[test]
 fn test_parse_status_code_overflow_returns_none() {
-    // A status number that overflows u16 (from a malicious/garbled server) must
-    // be rejected, not silently truncated, so it cannot feed a bogus code into
-    // detection comparisons.
     assert_eq!(parse_status_code("HTTP/1.1 99999 Custom"), None);
     assert_eq!(parse_status_code("HTTP/1.1 4294967296 X"), None);
 }
 
 #[test]
 fn test_parse_status_code_non_numeric_token_returns_none() {
-    // Valid protocol but a non-numeric status token → None.
     assert_eq!(parse_status_code("HTTP/1.1 OK"), None);
     assert_eq!(parse_status_code("HTTP/2 abc"), None);
 }
