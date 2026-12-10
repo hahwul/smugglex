@@ -1,0 +1,32 @@
+# smugglex
+
+> HTTP Request Smuggling Scanner
+
+## Pages
+
+- [smugglex](https://smugglex.hahwul.com/): smugglex is an HTTP request smuggling scanner written in Rust.
+
+## Advanced
+
+- [Exploitation](https://smugglex.hahwul.com/advanced/exploitation/): Post-detection exploitation capabilities
+- [Fingerprinting](https://smugglex.hahwul.com/advanced/fingerprinting/): Proxy and server fingerprinting
+- [Fuzzing](https://smugglex.hahwul.com/advanced/fuzzing/): Mutation-based payload fuzzing
+- [Pipeline](https://smugglex.hahwul.com/advanced/pipeline/): Integrating smugglex with other tools
+
+## Checks
+
+- [0.CL](https://smugglex.hahwul.com/checks/0-cl/): Expect/body-pause response-queue detection for 0.CL request smuggling
+- [CL.0](https://smugglex.hahwul.com/checks/cl-0/): Same-connection response-queue detection for CL.0 request smuggling
+- [CL-Edge](https://smugglex.hahwul.com/checks/cl-edge/): Edge cases in Content-Length parsing
+- [CL.TE](https://smugglex.hahwul.com/checks/cl-te/): Content-Length vs Transfer-Encoding desynchronization
+- [H2](https://smugglex.hahwul.com/checks/h2/): HTTP/2 protocol smuggling
+- [H2C](https://smugglex.hahwul.com/checks/h2c/): Request smuggling through HTTP/2 cleartext upgrades
+- [TE.CL](https://smugglex.hahwul.com/checks/te-cl/): Transfer-Encoding vs Content-Length desynchronization
+- [TE.TE](https://smugglex.hahwul.com/checks/te-te/): Transfer-Encoding obfuscation attacks
+
+## Installation
+
+- [Options](https://smugglex.hahwul.com/usage/options/): smugglex command-line options and defaults
+- [Output](https://smugglex.hahwul.com/usage/output/): Plain text and JSON report formats in smugglex
+- [Quick Start](https://smugglex.hahwul.com/usage/quick-start/): Run your first smugglex scan
+
