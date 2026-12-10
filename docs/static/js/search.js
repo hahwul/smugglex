@@ -1,67 +1,105 @@
-let searchIndex = null;
-let fuse = null;
+(function () {
+  'use strict';
 
-function openSearch() {
-  document.getElementById('searchOverlay').classList.add('active');
-  document.getElementById('searchInput').focus();
-  if (!searchIndex) loadSearchIndex();
-}
+  const dialog = document.getElementById('searchDialog');
+  if (!dialog) return;
 
-function closeSearch() {
-  document.getElementById('searchOverlay').classList.remove('active');
-  document.getElementById('searchInput').value = '';
-  document.getElementById('searchResults').innerHTML = '';
-}
-
-async function loadSearchIndex() {
-  try {
-    const res = await fetch('/search.json');
-    searchIndex = await res.json();
-    fuse = new Fuse(searchIndex, {
-      keys: ['title', 'content'],
-      threshold: 0.3,
-      includeMatches: true,
-    });
-  } catch (e) {
-    console.error('Failed to load search index:', e);
-  }
-}
-
-document.addEventListener('keydown', function (e) {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
-    e.preventDefault();
-    openSearch();
-  }
-  if (e.key === 'Escape') {
-    closeSearch();
-  }
-});
-
-document.addEventListener('DOMContentLoaded', function () {
+  const trigger = document.querySelector('.search-trigger');
   const input = document.getElementById('searchInput');
-  if (input) {
-    input.addEventListener('input', function () {
-      if (!fuse) return;
-      const query = this.value.trim();
-      const results = document.getElementById('searchResults');
-      if (!query) {
-        results.innerHTML = '';
-        return;
-      }
-      const matches = fuse.search(query).slice(0, 8);
-      if (matches.length === 0) {
-        results.innerHTML = '<div class="search-no-results">No results found</div>';
-        return;
-      }
-      results.innerHTML = matches
-        .map(
-          (m) =>
-            `<a class="search-result-item" href="${m.item.url}">
-          <div class="search-result-title">${m.item.title}</div>
-          <div class="search-result-snippet">${(m.item.content || '').substring(0, 120)}...</div>
-        </a>`
-        )
-        .join('');
-    });
+  const results = document.getElementById('searchResults');
+  const status = document.getElementById('searchStatus');
+  const indexUrl = new URL(dialog.dataset.indexUrl, document.baseURI);
+  let fuse;
+  let loading;
+
+  function renderResults() {
+    results.replaceChildren();
+    status.textContent = '';
+    const query = input.value.trim();
+    if (!query) return;
+
+    const matches = fuse.search(query).slice(0, 8);
+    for (const { item } of matches) {
+      const link = document.createElement('a');
+      link.className = 'search-result-item';
+      link.href = item.url;
+
+      const title = document.createElement('div');
+      title.className = 'search-result-title';
+      title.textContent = item.title;
+      const snippet = document.createElement('div');
+      snippet.className = 'search-result-snippet';
+      const content = item.content || '';
+      snippet.textContent = content.length > 120 ? content.slice(0, 120) + '…' : content;
+
+      link.append(title, snippet);
+      results.append(link);
+    }
+    if (!matches.length) status.textContent = 'No results found';
   }
-});
+
+  async function loadSearchIndex() {
+    try {
+      const response = await fetch(indexUrl);
+      if (!response.ok) throw new Error('Search index returned HTTP ' + response.status);
+      const entries = await response.json();
+      if (!Array.isArray(entries)) throw new Error('Invalid search index format');
+      const documents = [];
+      for (const item of entries) {
+        if (!item || typeof item.url !== 'string' || !item.url.trim() || typeof item.title !== 'string') continue;
+        let url;
+        try {
+          url = new URL(item.url, indexUrl);
+        } catch {
+          continue;
+        }
+        if (!['http:', 'https:'].includes(url.protocol) || url.origin !== indexUrl.origin) continue;
+        documents.push({
+          title: item.title,
+          content: typeof item.content === 'string' ? item.content : '',
+          url: url.href,
+        });
+      }
+      fuse = new Fuse(documents, { keys: ['title', 'content'], threshold: 0.3 });
+    } catch (error) {
+      console.error('Failed to load search index:', error);
+    }
+  }
+
+  function openSearch() {
+    if (dialog.open) {
+      input.focus();
+      return;
+    }
+
+    input.value = '';
+    results.replaceChildren();
+    status.textContent = '';
+    dialog.showModal();
+    if (fuse) return;
+
+    status.textContent = 'Loading search…';
+    if (!loading) {
+      loading = loadSearchIndex().then(function () {
+        loading = undefined;
+        if (!dialog.open) return;
+        if (fuse) renderResults();
+        else status.textContent = 'Search unavailable. Close and reopen Search to retry.';
+      });
+    }
+  }
+
+  trigger.addEventListener('click', openSearch);
+  dialog.addEventListener('click', function (event) {
+    if (event.target === dialog) dialog.close();
+  });
+  input.addEventListener('input', function () {
+    if (fuse) renderResults();
+  });
+  document.addEventListener('keydown', function (event) {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      openSearch();
+    }
+  });
+})();

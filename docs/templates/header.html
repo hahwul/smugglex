@@ -20,18 +20,18 @@
 <a class="skip-link" href="#main">Skip to content</a>
 {% include "icons.html" %}
 <nav class="nav nav-docs">
-  <button class="nav-toggle" aria-label="Toggle navigation" onclick="toggleNav()"><svg class="ico"><use href="#i-menu"/></svg></button>
+  <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false" onclick="toggleNav()"><svg class="ico"><use href="#i-menu"/></svg></button>
   <a href="{{ base_url }}/" class="brand">
     <img src="{{ base_url }}/images/logo-single.png" alt="">
     <span class="name">smuggle<b>x</b></span>
   </a>
-  <div class="nav-links">
+  <div class="nav-links" id="navLinks">
     <a href="{{ base_url }}/usage/">Docs</a>
     <a href="{{ base_url }}/checks/">Checks</a>
     <a href="{{ base_url }}/advanced/">Advanced</a>
   </div>
   <div class="nav-right">
-    <button class="search-trigger" onclick="openSearch()" title="Search" aria-label="Search">
+    <button type="button" class="search-trigger" aria-haspopup="dialog" aria-controls="searchDialog" title="Search" aria-label="Search">
       <svg class="ico"><use href="#i-search"/></svg>
       <span>Search</span>
       <kbd>&#8984;K</kbd>
@@ -40,13 +40,14 @@
   </div>
 </nav>
 <div class="nav-scrim" onclick="closeNav()"></div>
-<div class="search-overlay" id="searchOverlay" onclick="if(event.target===this)closeSearch()">
+<dialog class="search-dialog" id="searchDialog" aria-label="Search documentation" data-index-url="{{ base_url }}/search.json">
   <div class="search-modal">
     <div class="search-input-wrap">
       <svg class="ico"><use href="#i-search"/></svg>
-      <input type="text" id="searchInput" placeholder="Search documentation..." autocomplete="off" aria-label="Search documentation">
-      <kbd onclick="closeSearch()">ESC</kbd>
+      <input type="text" id="searchInput" placeholder="Search documentation..." autocomplete="off" aria-label="Search documentation" autofocus>
+      <form method="dialog"><button type="submit" aria-label="Close search" title="Close search">Esc</button></form>
     </div>
+    <div class="search-status" id="searchStatus" role="status"></div>
     <div class="search-results" id="searchResults"></div>
   </div>
-</div>
+</dialog>
