@@ -14,6 +14,7 @@
 
   function renderResults() {
     results.replaceChildren();
+    status.classList.remove('visually-hidden');
     status.textContent = '';
     const query = input.value.trim();
     if (!query) return;
@@ -35,7 +36,13 @@
       link.append(title, snippet);
       results.append(link);
     }
-    if (!matches.length) status.textContent = 'No results found';
+    results.scrollTop = 0;
+    if (matches.length) {
+      status.classList.add('visually-hidden');
+      status.textContent = matches.length === 1 ? '1 result' : matches.length + ' results';
+    } else {
+      status.textContent = 'No results found';
+    }
   }
 
   async function loadSearchIndex() {
@@ -74,6 +81,7 @@
 
     input.value = '';
     results.replaceChildren();
+    status.classList.remove('visually-hidden');
     status.textContent = '';
     dialog.showModal();
     if (fuse) return;
