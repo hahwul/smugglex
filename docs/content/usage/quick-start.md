@@ -51,4 +51,4 @@ smugglex -x http://127.0.0.1:8080 https://target.com
 smugglex --max-payloads 10 https://target.com
 ```
 
-> smugglex uses POST method by default. Use `-m` to change the HTTP method.
+> smugglex uses `POST` by default. Use `-m` to change the HTTP method.

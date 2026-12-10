@@ -3,17 +3,17 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="smugglex is a fast, Rust-powered HTTP Request Smuggling scanner. Detect CL.TE, TE.CL, TE.TE, H2C, H2 downgrade and CL-Edge desync with timing-based detection.">
+  <meta name="description" content="{{ page.description }}">
   <meta name="theme-color" content="#08090b">
   <title>smugglex - HTTP Request Smuggling Scanner</title>
   <meta property="og:type" content="website">
   <meta property="og:title" content="smugglex - HTTP Request Smuggling Scanner">
-  <meta property="og:description" content="Fast, Rust-powered HTTP Request Smuggling scanner. Timing-based, protocol-aware desync detection for security researchers.">
+  <meta property="og:description" content="{{ page.description }}">
   <meta property="og:url" content="{{ base_url }}/">
   <meta property="og:image" content="{{ base_url }}/images/preview.jpg">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="smugglex - HTTP Request Smuggling Scanner">
-  <meta name="twitter:description" content="Fast, Rust-powered HTTP Request Smuggling scanner. Timing-based, protocol-aware desync detection.">
+  <meta name="twitter:description" content="{{ page.description }}">
   <meta name="twitter:image" content="{{ base_url }}/images/preview.jpg">
   <link rel="preconnect" href="{{ base_url }}">
   <link rel="preload" as="font" type="font/woff2" href="{{ base_url }}/fonts/space-grotesk-700.woff2" crossorigin>
@@ -49,8 +49,8 @@
   <header class="hero wrap">
     <div class="hero-copy">
       <span class="eyebrow reveal">HTTP desync scanner</span>
-      <h1 class="reveal" style="--d:.05s">Hunt HTTP request <span class="venom">smuggling.</span></h1>
-      <p class="lede reveal" style="--d:.12s">smugglex finds where front-end and back-end servers disagree on request boundaries. Timing-based, protocol-aware, and written in Rust.</p>
+      <h1 class="reveal" style="--d:.05s">Scan for HTTP request <span class="venom">smuggling</span></h1>
+      <p class="lede reveal" style="--d:.12s">smugglex checks whether front-end and back-end servers agree on where one HTTP request ends and the next begins.</p>
       <div class="hero-cta reveal" style="--d:.18s">
         <a href="{{ base_url }}/usage/" class="btn btn-primary">Get started <svg class="ico"><use href="#i-arrow-right"/></svg></a>
         <a href="https://github.com/hahwul/smugglex" target="_blank" rel="noopener" class="btn btn-ghost"><svg class="ico"><use href="#i-github"/></svg> View on GitHub</a>
@@ -66,8 +66,7 @@
   <section class="section-tight">
     <div class="wrap">
       <div class="section-head center reveal">
-        <h2>Scan in one command.</h2>
-        <p style="margin-left:auto;margin-right:auto;">One static binary. Point it at a target, or pipe in a list, and get structured findings back.</p>
+        <h2>Install smugglex</h2>
       </div>
       <div class="reveal" style="--d:.06s">
         <div class="install-bar">
@@ -101,13 +100,12 @@
   <section class="section">
     <div class="wrap">
       <div class="section-head reveal">
-        <h2>Six ways servers disagree.</h2>
-        <p>Each check targets one parser mismatch between the front-end and the back-end. Run the whole suite, or select with <code>-c</code>.</p>
+        <h2>Request smuggling checks</h2>
       </div>
       <div class="checks-grid">
         <a href="{{ base_url }}/checks/cl-te/" class="check feature wide reveal">
           <span class="tag">CL.TE</span>
-          <p>Content-Length says one thing, Transfer-Encoding says another. The classic desync, confirmed by timing.</p>
+          <p>Checks for disagreement over Content-Length and Transfer-Encoding.</p>
           <div class="timing">
             <div class="row"><span>baseline</span><span class="track"><span class="fill normal"></span></span><span class="val">45 ms</span></div>
             <div class="row"><span>payload</span><span class="track"><span class="fill attack"></span></span><span class="val">5023 ms</span></div>
@@ -116,17 +114,17 @@
         </a>
         <a href="{{ base_url }}/checks/h2/" class="check reveal" style="--d:.05s">
           <span class="tag">H2</span>
-          <p>HTTP/2 to HTTP/1.1 downgrade over real ALPN h2. Catches H2.CL and H2.TE.</p>
+          <p>Checks how servers handle HTTP/2 features.</p>
           <span class="go">Read the technique <svg class="ico"><use href="#i-chevron-right"/></svg></span>
         </a>
         <a href="{{ base_url }}/checks/te-cl/" class="check reveal">
           <span class="tag">TE.CL</span>
-          <p>Transfer-Encoding vs Content-Length. The mirror image of CL.TE.</p>
+          <p>Checks the reverse of CL.TE, with Transfer-Encoding at the front end and Content-Length at the back end.</p>
           <span class="go">Read <svg class="ico"><use href="#i-chevron-right"/></svg></span>
         </a>
         <a href="{{ base_url }}/checks/te-te/" class="check reveal" style="--d:.05s">
           <span class="tag">TE.TE</span>
-          <p>Transfer-Encoding obfuscation. Over 40 header variants are tried.</p>
+          <p>Tests more than 40 variants of the Transfer-Encoding header.</p>
           <span class="go">Read <svg class="ico"><use href="#i-chevron-right"/></svg></span>
         </a>
         <a href="{{ base_url }}/checks/h2c/" class="check reveal" style="--d:.1s">
@@ -136,7 +134,7 @@
         </a>
         <a href="{{ base_url }}/checks/cl-edge/" class="check full reveal">
           <span class="tag">CL-Edge</span>
-          <p>Content-Length edge cases. Malformed, duplicated and whitespace-padded length headers that slip past a validator but split at the next hop.</p>
+          <p>Checks how servers parse malformed or ambiguous Content-Length headers.</p>
           <span class="go">Read the technique <svg class="ico"><use href="#i-chevron-right"/></svg></span>
         </a>
       </div>
@@ -147,30 +145,29 @@
   <section class="section">
     <div class="wrap">
       <div class="section-head reveal">
-        <h2>Timing tells the truth.</h2>
-        <p>No guessing from response bodies. smugglex measures how long the back-end takes to answer, then compares against a clean baseline.</p>
+        <h2>Timing-based detection</h2>
+        <p>Some checks compare response times with a baseline to look for signs of request smuggling.</p>
       </div>
       <div class="steps">
         <div class="step reveal">
           <svg class="ico" style="font-size:1.5rem;color:var(--acid)"><use href="#i-clock"/></svg>
           <h3>Measure the baseline</h3>
-          <p>It sends a few clean requests, three by default, and records how fast the server normally responds.</p>
+          <p>smugglex sends three baseline requests by default and records their response times.</p>
         </div>
         <div class="step reveal" style="--d:.07s">
           <svg class="ico" style="font-size:1.5rem;color:var(--acid)"><use href="#i-bolt"/></svg>
-          <h3>Send the payload</h3>
-          <p>Then it delivers desync payloads crafted for each technique against the same endpoint.</p>
+          <h3>Run the check</h3>
+          <p>smugglex runs the check against the same endpoint.</p>
         </div>
         <div class="step reveal" style="--d:.14s">
           <svg class="ico" style="font-size:1.5rem;color:var(--acid)"><use href="#i-gauge"/></svg>
           <h3>Compare the timing</h3>
-          <p>A reply that stalls past three times baseline, or a full second longer, means the parsers disagreed.</p>
+          <p>A response that takes much longer than the baseline can indicate a parsing mismatch.</p>
         </div>
       </div>
       <div class="how-viz reveal" style="--d:.1s">
         <div class="vrow"><span class="vlabel">clean baseline</span><span class="vtrack"><span class="vfill a"></span></span><span class="vval">45 ms</span></div>
         <div class="vrow"><span class="vlabel">CL.TE payload</span><span class="vtrack"><span class="vfill b"></span></span><span class="vval hit">5023 ms</span></div>
-        <p style="color:var(--fg-3);font-size:0.85rem;margin:0.4rem 0 0;">A five-second stall on a 45 ms endpoint is the signature of a smuggled request waiting on a body that never arrives.</p>
       </div>
     </div>
   </section>
@@ -180,18 +177,16 @@
     <div class="wrap split">
       <div class="reveal">
         <div class="section-head" style="margin-bottom:1.5rem;">
-          <h2>Built for pipelines and agents.</h2>
-          <p>Clean JSON on stdout, meaningful exit codes, and one batch envelope for every run. Drop smugglex into CI or an agent loop without scraping logs.</p>
+          <h2>JSON reports</h2>
         </div>
         <ul class="feat-list">
-          <li><svg class="ico"><use href="#i-code"/></svg><span><b>Pure JSON on stdout.</b> <span>With <code>--json</code>, only the document prints. Logs stay on stderr.</span></span></li>
-          <li><svg class="ico"><use href="#i-stack"/></svg><span><b>Batch envelope.</b> <span>A <code>results[]</code> array plus a summary, even for a single target.</span></span></li>
-          <li><svg class="ico"><use href="#i-branch"/></svg><span><b>Composable.</b> <span>Pipe URLs in from any recon tool, pipe findings out to jq.</span></span></li>
+          <li><svg class="ico"><use href="#i-code"/></svg><span><b>JSON on stdout.</b> <span>With <code>--json</code>, the report goes to stdout and any logs go to stderr.</span></span></li>
+          <li><svg class="ico"><use href="#i-stack"/></svg><span><b>Report structure.</b> <span>Every report includes a <code>results</code> array and a <code>summary</code> object.</span></span></li>
         </ul>
         <div class="exit-codes">
-          <div class="ec"><span class="k">0</span><span class="v">clean, no smuggling found</span></div>
-          <div class="ec"><span class="k">1</span><span class="v">at least one vulnerable check</span></div>
-          <div class="ec"><span class="k">2</span><span class="v">usage or input error</span></div>
+          <div class="ec"><span class="k">0</span><span class="v">no vulnerabilities found</span></div>
+          <div class="ec"><span class="k">1</span><span class="v">at least one vulnerability found</span></div>
+          <div class="ec"><span class="k">2</span><span class="v">error with no vulnerabilities found</span></div>
         </div>
       </div>
       <div class="code-card reveal" style="--d:.08s">
@@ -222,8 +217,7 @@
   <section class="section">
     <div class="wrap">
       <div class="section-head reveal">
-        <h2>More than a checklist.</h2>
-        <p>Everything you need to go from a URL to a confirmed, reproducible desync.</p>
+        <h2>Other features</h2>
       </div>
       <div class="features">
         <div class="feature-item reveal">
@@ -248,7 +242,7 @@
         </div>
         <div class="feature-item reveal" style="--d:.05s">
           <span class="fi-ico"><svg class="ico"><use href="#i-package"/></svg></span>
-          <div><h3>Single static binary</h3><p>Rust, no runtime. Install with Homebrew, Cargo, Nix, Snap, or a prebuilt release.</p></div>
+          <div><h3>Single static binary</h3><p>Download a prebuilt binary or install with Homebrew, Cargo, Nix, or Snap.</p></div>
         </div>
       </div>
     </div>
@@ -259,8 +253,8 @@
     <div class="wrap">
       <div class="cta reveal">
         <img class="mark" src="{{ base_url }}/images/logo-single.png" alt="">
-        <h2>Ship it before they <span class="venom">smuggle</span> it.</h2>
-        <p>smugglex is open source and MIT licensed. Point it at a target and find the desync first.</p>
+        <h2>Open <span class="venom">source</span></h2>
+        <p>smugglex is available under the MIT License.</p>
         <div class="cta-actions">
           <a href="{{ base_url }}/usage/" class="btn btn-primary">Get started <svg class="ico"><use href="#i-arrow-right"/></svg></a>
           <a href="https://github.com/hahwul/smugglex" target="_blank" rel="noopener" class="btn btn-ghost"><svg class="ico"><use href="#i-github"/></svg> View on GitHub</a>
@@ -278,7 +272,7 @@
             <img src="{{ base_url }}/images/logo-single.png" alt="">
             <span class="name">smuggle<b>x</b></span>
           </a>
-          <p>Rust-powered HTTP Request Smuggling scanner for security researchers and red teams.</p>
+          <p>HTTP request smuggling scanner written in Rust.</p>
         </div>
         <div class="footer-col">
           <h4>Docs</h4>

@@ -1,6 +1,4 @@
 +++
 title = "Advanced"
-description = "Advanced smugglex features"
+description = "Fingerprinting, fuzzing, exploitation, and pipelines in smugglex"
 +++
-
-Beyond basic scanning, smugglex provides advanced capabilities for thorough security testing.
