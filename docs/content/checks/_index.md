@@ -1,9 +1,9 @@
 +++
 title = "Checks"
-description = "Smuggling techniques supported by smugglex"
+description = "HTTP request smuggling checks available in smugglex"
 +++
 
-smugglex supports 10 types of HTTP Request Smuggling checks. Each exploits differences in how front-end and back-end servers parse HTTP requests.
+smugglex includes 10 checks for HTTP request smuggling. They look for differences in how front-end and back-end servers interpret HTTP requests.
 
 | Check | Description |
 |-------|-------------|
@@ -28,7 +28,7 @@ With no `-c/--checks`, smugglex runs the default set (`cl-te`, `te-cl`, `te-te`,
 
 ## Detection Method
 
-smugglex uses **timing-based detection**. It measures baseline response times, then sends smuggling payloads and compares. A response is flagged only when it is *both* well past the baseline — at least 3× the median (or the slowest baseline + 500 ms, whichever is larger) — *and* over 1 second, which indicates desynchronization.
+For timing-based checks, smugglex compares response times with a baseline. A response counts as delayed when it exceeds both 1 second and the baseline threshold. The threshold is the larger of 3× the median baseline time and the slowest baseline time plus 500 ms. A delay can be a sign of desynchronization.
 
 The opt-in `cl-0` check uses a different signal: it sends a setup request and a normal follow-up over the same connection, verifies the control sequence against a fresh baseline, and requires the response-queue shift to reproduce.
 

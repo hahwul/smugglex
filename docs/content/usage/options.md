@@ -1,6 +1,6 @@
 +++
 title = "Options"
-description = "All CLI options for smugglex"
+description = "smugglex command-line options and defaults"
 +++
 
 ## Target
@@ -53,8 +53,8 @@ With no `--checks`, smugglex runs the default set — `cl-te`, `te-cl`, `te-te`,
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-o, --output` | | Save results to file |
-| `-f, --format` | plain | Output format: `plain` or `json` |
+| `-o, --output` | | Save results to a file |
+| `-f, --format` | plain | Choose `plain` or `json` output |
 | `--json` | | Shorthand for `--format json` (takes precedence over `-f`) |
 | `-V, --verbose` | | Enable detailed logging |
 | `-q, --quiet` | | Quiet mode (only show vulnerabilities) |

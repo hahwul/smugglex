@@ -1,9 +1,9 @@
 +++
 title = "CL-Edge"
-description = "Content-Length edge case attacks"
+description = "Edge cases in Content-Length parsing"
 +++
 
-Tests edge cases in `Content-Length` header parsing. Different servers may interpret malformed or ambiguous Content-Length values differently.
+This check looks for inconsistent parsing of malformed or ambiguous `Content-Length` headers.
 
 ## Edge Cases
 

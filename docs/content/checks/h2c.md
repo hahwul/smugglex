@@ -1,9 +1,9 @@
 +++
 title = "H2C"
-description = "HTTP/2 Cleartext smuggling"
+description = "Request smuggling through HTTP/2 cleartext upgrades"
 +++
 
-Tests HTTP/2 Cleartext (h2c) upgrade smuggling. The front-end may forward an `Upgrade: h2c` request to a back-end that handles it differently, allowing request smuggling through the upgrade mechanism.
+The H2C check looks for request smuggling during HTTP/2 cleartext (h2c) upgrades. The front-end may forward an `Upgrade: h2c` request to a back-end that handles it differently.
 
 ## Tested Payloads
 

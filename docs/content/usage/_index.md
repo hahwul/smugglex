@@ -1,6 +1,6 @@
 +++
 title = "Installation"
-description = "Install smugglex on your system"
+description = "Installation options and build requirements for smugglex"
 +++
 
 ## Homebrew
@@ -29,11 +29,11 @@ nix profile install github:hahwul/smugglex
 
 ## Binary Download
 
-Pre-built binaries are available from [GitHub Releases](https://github.com/hahwul/smugglex/releases).
+Download a prebuilt binary from [GitHub Releases](https://github.com/hahwul/smugglex/releases).
 
 ## Build from Source
 
-Requires Rust 1.88+.
+Building from source requires Rust 1.88 or later.
 
 ```bash
 git clone https://github.com/hahwul/smugglex

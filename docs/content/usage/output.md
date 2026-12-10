@@ -1,11 +1,11 @@
 +++
 title = "Output"
-description = "Understanding smugglex output formats"
+description = "Plain text and JSON report formats in smugglex"
 +++
 
 ## Plain Text
 
-Default output format. Timestamped log lines (`INF`/`WRN`/`ERR`) report progress, and each finding is printed as a detail block.
+smugglex defaults to plain text. Timestamped log lines (`INF`, `WRN`, and `ERR`) show progress, and smugglex prints the details of each finding separately.
 
 ```bash
 smugglex https://target.com
@@ -31,7 +31,7 @@ When nothing is found, smugglex logs `smuggling found 0 vulnerabilities`.
 
 ## JSON (Machine Readable)
 
-Use `-f json` or `--json` for clean, structured output suitable for AI agents, scripts, jq, and CI systems.
+Use `-f json` or `--json` for a JSON report.
 
 ```bash
 smugglex --json https://target.com
@@ -39,10 +39,13 @@ smugglex --json https://target.com
 smugglex -f json https://target.com
 ```
 
-Key properties for automation:
-- **Stdout is pure JSON** — no progress bars, no log lines.
-- **Exit code** indicates findings: `0` = clean, `1` = vulnerable found, `2` = input/usage error.
-- JSON mode always emits a batch envelope with `results[]` + `summary`, even for a single target.
+In JSON mode, stdout contains only the JSON report. Every report has a `results` array and a `summary` object, even for a single target.
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | No vulnerabilities found |
+| `1` | At least one vulnerability found |
+| `2` | Usage, input, scan, or report write error when no vulnerability was found |
 
 ```json
 {
@@ -62,7 +65,7 @@ Key properties for automation:
 }
 ```
 
-Write to file while keeping stdout clean:
+Use `-o` to save a copy of the report to a file.
 
 ```bash
 smugglex --json -o report.json https://target.com
@@ -76,4 +79,4 @@ Save vulnerable payloads as raw HTTP requests for manual verification.
 smugglex --export-payloads ./payloads https://target.com
 ```
 
-Creates files named `<proto>_<host>_<check>_<index>.txt` — for example `payloads/https_target_com_cl-te_3.txt` — each containing the raw HTTP request.
+Each file contains one raw HTTP request. File names follow the pattern `<proto>_<host>_<check>_<index>.txt`. One example is `payloads/https_target_com_cl-te_3.txt`.
