@@ -1,7 +1,7 @@
 {% include "header.html" %}
 <div class="docs">
   {% include "sidebar.html" %}
-  <main class="docs-main" id="main">
+  <main class="docs-main" id="main" tabindex="-1">
     <div class="prose">
       <nav class="doc-breadcrumb"><a href="{{ base_url }}/usage/">Docs</a><svg class="ico"><use href="#i-chevron-right"/></svg><span>{{ page.title }}</span></nav>
       <h1>{{ page.title }}</h1>
@@ -9,9 +9,9 @@
     </div>
     {% include "docs-footer.html" %}
   </main>
-  <aside class="docs-toc" id="docsToc">
-    <div class="toc-title">On this page</div>
-    <nav id="tocNav"></nav>
+  <aside class="docs-toc" id="docsToc" hidden>
+    <div class="toc-title" id="tocTitle">On this page</div>
+    <nav id="tocNav" aria-labelledby="tocTitle"></nav>
   </aside>
 </div>
 {% include "scripts.html" %}

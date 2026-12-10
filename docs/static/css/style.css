@@ -117,6 +117,7 @@ img { max-width: 100%; display: block; }
   will-change: opacity, transform;
 }
 .reveal-ready .reveal.in { opacity: 1; transform: none; }
+.reveal-ready .reveal:focus-within { opacity: 1; transform: none; transition: none; }
 
 /* ---------- Shared layout ---------- */
 .wrap { width: 100%; max-width: var(--wrap); margin: 0 auto; padding: 0 1.5rem; }
@@ -519,14 +520,14 @@ img { max-width: 100%; display: block; }
 .doc-breadcrumb a { color: var(--fg-3); }
 .doc-breadcrumb a:hover { color: var(--acid); }
 
-.prose { max-width: 780px; }
+.prose { max-width: 780px; overflow-wrap: anywhere; }
 .prose h1 { font-size: clamp(2rem, 4vw, 2.6rem); font-weight: 700; letter-spacing: -0.03em;
   line-height: 1.12; color: var(--fg); margin-bottom: 0.4rem; }
 .prose > p:first-of-type, .prose .lead { color: var(--fg-2); }
 .prose h2 { font-size: 1.5rem; font-weight: 600; letter-spacing: -0.02em; color: var(--fg);
-  margin: 2.75rem 0 0.9rem; padding-bottom: 0.5rem; scroll-margin-top: 80px;
+  margin: 2.75rem 0 0.9rem; padding-bottom: 0.5rem;
   border-bottom: 1px solid var(--line); }
-.prose h3 { font-size: 1.18rem; font-weight: 600; color: var(--fg); margin: 2rem 0 0.6rem; scroll-margin-top: 80px; }
+.prose h3 { font-size: 1.18rem; font-weight: 600; color: var(--fg); margin: 2rem 0 0.6rem; }
 .prose h4 { font-size: 1rem; font-weight: 600; color: var(--fg); margin: 1.6rem 0 0.5rem; }
 .prose p { margin-bottom: 1.05rem; line-height: 1.75; color: var(--fg); }
 .prose ul, .prose ol { margin: 0 0 1.15rem; padding-left: 1.4rem; }
@@ -578,7 +579,6 @@ pre:hover .copy-code { opacity: 1; transform: none; }
 .prose td { padding: 0.65rem 0.85rem; border-bottom: 1px solid var(--line); vertical-align: top; color: var(--fg); }
 .prose tr:last-child td { border-bottom: none; }
 .prose tbody tr:hover { background: rgba(255,255,255,0.015); }
-.prose td code { white-space: nowrap; }
 
 /* blockquote (quote convention keeps its rule) + callouts (tinted boxes, no colored bar) */
 .prose blockquote {
@@ -644,7 +644,6 @@ nav.pagination a:hover { color: var(--acid); border-color: var(--acid); text-dec
 .docs-toc nav a.active { color: var(--acid); font-weight: 500; }
 .docs-toc nav a.active::before { opacity: 1; }
 .docs-toc nav a.toc-h3 { padding-left: 1.6rem; font-size: 0.74rem; }
-.docs-toc:empty, .docs-toc.hidden { visibility: hidden; }
 
 /* docs footer */
 .docs-footer { margin-top: 3.5rem; padding-top: 1.75rem; border-top: 1px solid var(--line);
