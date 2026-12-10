@@ -39,12 +39,12 @@
       if (firstLink) firstLink.focus();
     }
   };
-  window.closeNav = function () {
+  window.closeNav = function (restoreToggleFocus = false) {
     if (!document.body.classList.contains("nav-open")) return;
-    var restoreFocus = navPanel.contains(document.activeElement) && navToggle.offsetWidth > 0;
+    var focusWasInPanel = navPanel.contains(document.activeElement);
     document.body.classList.remove("nav-open");
     navToggle.setAttribute("aria-expanded", "false");
-    if (restoreFocus) navToggle.focus();
+    if ((restoreToggleFocus || focusWasInPanel) && navToggle.offsetWidth > 0) navToggle.focus();
   };
 
   /* ---------- Copy helpers ---------- */
@@ -146,6 +146,11 @@
     navToggle.setAttribute("aria-controls", navPanel.id);
     navPanel.addEventListener("click", function (event) {
       if (event.target.closest("a")) window.closeNav();
+    });
+    document.addEventListener("focusin", function (event) {
+      if (event.target !== navToggle && !navPanel.contains(event.target) && !event.target.closest("dialog")) {
+        window.closeNav();
+      }
     });
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape" && !document.querySelector("dialog[open]")) window.closeNav();
