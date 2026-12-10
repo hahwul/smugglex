@@ -30,7 +30,7 @@
     <img src="{{ base_url }}/images/logo-single.png" alt="">
     <span class="name">smuggle<b>x</b></span>
   </a>
-  <div class="nav-links">
+  <div class="nav-links" id="navLinks">
     <a href="{{ base_url }}/usage/">Docs</a>
     <a href="{{ base_url }}/checks/">Checks</a>
     <a href="{{ base_url }}/advanced/">Advanced</a>
@@ -39,7 +39,7 @@
     <a href="https://github.com/hahwul/smugglex" target="_blank" rel="noopener" aria-label="GitHub"><svg class="ico" style="font-size:1.25rem"><use href="#i-github"/></svg></a>
     <a href="{{ base_url }}/usage/" class="btn btn-sm">Get started</a>
   </div>
-  <button class="nav-toggle" aria-label="Toggle menu" onclick="toggleNav()"><svg class="ico"><use href="#i-menu"/></svg></button>
+  <button type="button" class="nav-toggle" aria-label="Toggle menu" aria-expanded="false" onclick="toggleNav()"><svg class="ico"><use href="#i-menu"/></svg></button>
 </nav>
 <div class="nav-scrim" onclick="closeNav()"></div>
 
@@ -298,7 +298,7 @@
           <h4>Project</h4>
           <a href="https://github.com/hahwul/smugglex" target="_blank" rel="noopener">GitHub</a>
           <a href="https://github.com/hahwul/smugglex/releases" target="_blank" rel="noopener">Releases</a>
-          <a href="https://github.com/hahwul/smugglex/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
+          <a href="https://github.com/hahwul/smugglex/pulls" target="_blank" rel="noopener">Contributing</a>
           <a href="https://www.hahwul.com" target="_blank" rel="noopener">hahwul.com</a>
         </div>
       </div>

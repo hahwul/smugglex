@@ -2,9 +2,6 @@ title = "smugglex"
 description = "HTTP Request Smuggling Scanner"
 base_url = "https://smugglex.hahwul.com"
 
-[plugins]
-processors = ["markdown"]
-
 [content.files]
 allow_extensions = ["jpg", "jpeg", "png", "gif", "svg", "webp"]
 

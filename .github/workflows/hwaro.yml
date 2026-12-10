@@ -6,16 +6,21 @@ on:
     branches: [main]
     paths:
       - "docs/**"
-      - ".github/workflows/deploy-pages.yml"
+      - ".github/workflows/hwaro.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - ".github/workflows/hwaro.yml"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    if: github.ref != 'refs/heads/main'
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -28,7 +33,9 @@ jobs:
 
   deploy:
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -38,4 +45,3 @@ jobs:
         with:
           build_dir: "docs"
           token: ${{ secrets.GITHUB_TOKEN }}
-          
