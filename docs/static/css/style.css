@@ -30,7 +30,7 @@
 
   --fg:      #e9ebef;
   --fg-2:    #a3a9b4;
-  --fg-3:    #6f747e;
+  --fg-3:    #858a94;
   --fg-4:    #52565f;
 
   /* venom-green accent (the only brand accent) */
@@ -268,11 +268,9 @@ img { max-width: 100%; display: block; }
 }
 .install-bar .prompt { color: var(--acid); }
 .install-bar code {
-  flex: 1; background: none; border: none; padding: 0; color: var(--fg);
-  font-family: var(--font-mono); font-size: 0.9rem; white-space: nowrap;
-  overflow-x: auto; scrollbar-width: none;
+  flex: 1; min-width: 0; background: none; border: none; padding: 0; color: var(--fg);
+  font-family: var(--font-mono); font-size: 0.9rem; overflow-wrap: anywhere;
 }
-.install-bar code::-webkit-scrollbar { display: none; }
 .copy-btn {
   display: inline-flex; align-items: center; gap: 0.35rem;
   background: var(--bg-3); border: 1px solid var(--line-2); color: var(--fg-2);
@@ -300,7 +298,7 @@ img { max-width: 100%; display: block; }
   font-family: var(--font-mono); font-size: 0.76rem; color: var(--fg-3); letter-spacing: 0.02em;
 }
 .term-body {
-  padding: 1.1rem 1.25rem 1.35rem; overflow-x: auto;
+  padding: 1.1rem 1.25rem 1.35rem;
   font-family: var(--font-mono); font-size: 0.82rem; line-height: 1.75;
 }
 .term-body pre { margin: 0; background: none; border: none; padding: 0; }
@@ -554,6 +552,7 @@ pre::-webkit-scrollbar { height: 8px; }
 pre::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 4px; }
 pre code { background: none; border: none; padding: 0; font-size: 0.82rem; color: var(--fg); }
 pre .hljs { background: none; color: var(--fg); }
+.docs-main pre > code.hljs { overflow: visible; }
 
 .copy-code {
   position: absolute; top: 0.55rem; right: 0.55rem; z-index: 2;
