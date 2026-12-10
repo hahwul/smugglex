@@ -1,49 +1,66 @@
-/* Table of contents — builds from headings, highlights active via
-   IntersectionObserver (no scroll listeners). */
+/* Keep the table of contents in sync with the reading position. */
 document.addEventListener('DOMContentLoaded', function () {
-  var main = document.querySelector('.docs-main');
-  var tocNav = document.getElementById('tocNav');
-  var tocAside = document.getElementById('docsToc');
+  const main = document.querySelector('.docs-main');
+  const tocNav = document.getElementById('tocNav');
+  const tocAside = document.getElementById('docsToc');
   if (!main || !tocNav || !tocAside) return;
 
-  var headings = main.querySelectorAll('h2[id], h3[id]');
-  if (headings.length < 2) { tocAside.classList.add('hidden'); return; }
+  const headings = Array.from(main.querySelectorAll('h2[id], h3[id]'));
+  if (headings.length < 2) return;
 
-  var links = new Map();
-  headings.forEach(function (h) {
-    var a = document.createElement('a');
-    a.href = '#' + encodeURIComponent(h.id);
-    links.set(h.id, a);
-    a.textContent = h.textContent;
-    if (h.tagName === 'H3') a.classList.add('toc-h3');
-    tocNav.appendChild(a);
+  const links = headings.map(function (heading) {
+    const link = document.createElement('a');
+    link.href = '#' + encodeURIComponent(heading.id);
+    link.textContent = heading.textContent;
+    if (heading.tagName === 'H3') link.classList.add('toc-h3');
+    tocNav.appendChild(link);
+    return link;
   });
+  tocAside.hidden = false;
 
-  function setActive(id) {
-    links.forEach(function (link, headingId) {
-      var active = headingId === id;
-      link.classList.toggle('active', active);
-      if (active) link.setAttribute('aria-current', 'location');
-      else link.removeAttribute('aria-current');
-    });
+  let activeLink;
+  let framePending = false;
+
+  function updateActive() {
+    framePending = false;
+    if (!tocAside.getClientRects().length) return;
+
+    const root = document.scrollingElement;
+    const offset = parseFloat(getComputedStyle(root).scrollPaddingTop) || 0;
+    const scrollEnd = root.scrollHeight - root.clientHeight;
+    const atEnd = root.scrollTop >= scrollEnd - 1;
+    const targetIndex = atEnd ? headings.indexOf(main.querySelector(':target')) : -1;
+    let activeIndex = 0;
+    if (targetIndex >= 0 && headings[targetIndex].getBoundingClientRect().top >= offset - 1) {
+      activeIndex = targetIndex;
+    } else if (atEnd && scrollEnd > 0) {
+      activeIndex = headings.length - 1;
+    } else {
+      for (let index = 0; index < headings.length; index++) {
+        if (headings[index].getBoundingClientRect().top > offset + 1) break;
+        activeIndex = index;
+      }
+    }
+
+    const link = links[activeIndex];
+    if (activeLink === link) return;
+    if (activeLink) {
+      activeLink.classList.remove('active');
+      activeLink.removeAttribute('aria-current');
+    }
+    link.classList.add('active');
+    link.setAttribute('aria-current', 'location');
+    activeLink = link;
   }
 
-  setActive(headings[0].id);
-  if (!('IntersectionObserver' in window)) return;
+  function scheduleUpdate() {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(updateActive);
+  }
 
-  var visible = new Set();
-  var io = new IntersectionObserver(function (entries) {
-    entries.forEach(function (e) {
-      if (e.isIntersecting) visible.add(e.target.id);
-      else visible.delete(e.target.id);
-    });
-    var current = null;
-    headings.forEach(function (h) { if (!current && visible.has(h.id)) current = h.id; });
-    if (!current) {
-      headings.forEach(function (h) { if (h.getBoundingClientRect().top < 120) current = h.id; });
-    }
-    setActive(current || headings[0].id);
-  }, { rootMargin: '-70px 0px -70% 0px', threshold: 0 });
-
-  headings.forEach(function (h) { io.observe(h); });
+  window.addEventListener('scroll', scheduleUpdate, { passive: true });
+  window.addEventListener('resize', scheduleUpdate);
+  window.addEventListener('hashchange', scheduleUpdate);
+  scheduleUpdate();
 });
