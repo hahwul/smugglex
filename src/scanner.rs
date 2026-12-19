@@ -399,9 +399,7 @@ fn header_line_contains_transfer_encoding(line: &str) -> bool {
     let literal_name = line.split_once(':').map_or(line, |(name, _)| name);
     is_transfer_encoding_header_name(literal_name)
         || line.split('\r').any(|fragment| {
-            let name = fragment
-                .split_once(':')
-                .map_or(fragment, |(name, _)| name);
+            let name = fragment.split_once(':').map_or(fragment, |(name, _)| name);
             is_transfer_encoding_header_name(name)
         })
 }
@@ -413,9 +411,7 @@ fn header_line_contains_content_length(line: &str) -> bool {
     let literal_name = line.split_once(':').map_or(line, |(name, _)| name);
     is_content_length_header_name(literal_name)
         || line.split('\r').any(|fragment| {
-            let name = fragment
-                .split_once(':')
-                .map_or(fragment, |(name, _)| name);
+            let name = fragment.split_once(':').map_or(fragment, |(name, _)| name);
             is_content_length_header_name(name)
         })
 }
@@ -453,10 +449,12 @@ async fn method_matched_baseline_samples(
         .await
         .into_iter()
         .map(|result| {
-            result.ok().map(|(response, duration)| MethodBaselineSample {
-                status_code: parse_status_code(response.lines().next().unwrap_or_default()),
-                duration,
-            })
+            result
+                .ok()
+                .map(|(response, duration)| MethodBaselineSample {
+                    status_code: parse_status_code(response.lines().next().unwrap_or_default()),
+                    duration,
+                })
         })
         .collect()
 }
@@ -774,8 +772,7 @@ pub(crate) fn build_control_request(payload: &[u8]) -> String {
         }
         skip_continuation = false;
 
-        if header_line_contains_transfer_encoding(line)
-            || header_line_contains_content_length(line)
+        if header_line_contains_transfer_encoding(line) || header_line_contains_content_length(line)
         {
             // The line may contain a bare-CR or folded framing-header spelling.
             // Drop the entire malformed field to keep the control from
@@ -968,9 +965,7 @@ fn control_structure_samples(samples: &[ControlObservation]) -> Vec<&ControlObse
 
 /// Choose the most common control header fingerprint. With ties, preserve the
 /// first observed shape to keep selection deterministic.
-fn modal_control_header_fingerprint(
-    samples: &[&ControlObservation],
-) -> ResponseHeaderFingerprint {
+fn modal_control_header_fingerprint(samples: &[&ControlObservation]) -> ResponseHeaderFingerprint {
     let mut selected = None;
     let mut selected_count = 0usize;
     for sample in samples {
