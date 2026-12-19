@@ -228,8 +228,9 @@ struct BaselineMeasurement {
     status_code: Option<u16>,
     /// Median baseline duration.
     duration: Duration,
-    /// Maximum baseline duration. Used to derive a noise-aware timing threshold
-    /// so that natural per-request variance does not trigger false positives.
+    /// Maximum duration among responses matching the representative status.
+    /// Used to derive a noise-aware timing threshold without letting a
+    /// transient gateway error inflate the threshold for normal responses.
     max_duration: Duration,
     /// Median semantic response body length for the representative status.
     /// Used by follow-up probes to detect post-attack body divergence.
@@ -251,9 +252,9 @@ struct MethodBaselineSample {
     status_code: Option<u16>,
 }
 
-/// True when the majority of baseline responses are gateway-timeout codes (408/504).
+/// True when the majority of baseline attempts return gateway-timeout codes (408/504).
 /// Used to suppress status-only smuggling signals on backends that naturally return those codes.
-/// A single transient timeout in baseline does NOT suppress the signal, which reduces false negatives.
+/// Failed or malformed attempts remain in the denominator, so a single transient timeout does not suppress the signal.
 fn baseline_majority_timeout(baseline_status_codes: &[Option<u16>]) -> bool {
     if baseline_status_codes.is_empty() {
         return false;
@@ -263,6 +264,30 @@ fn baseline_majority_timeout(baseline_status_codes: &[Option<u16>]) -> bool {
         .filter(|c| matches!(c, Some(408) | Some(504)))
         .count();
     timeouts * 2 > baseline_status_codes.len()
+}
+
+/// Select the modal known status code, preferring a known code over malformed
+/// observations when their counts tie.
+fn modal_status_code(status_codes: &[Option<u16>]) -> Option<u16> {
+    let mut modal_known_status = None;
+    let mut modal_known_count = 0usize;
+    for status_code in status_codes.iter().flatten() {
+        let count = status_codes
+            .iter()
+            .filter(|candidate| **candidate == Some(*status_code))
+            .count();
+        if count > modal_known_count {
+            modal_known_status = Some(*status_code);
+            modal_known_count = count;
+        }
+    }
+    let malformed_count = status_codes
+        .iter()
+        .filter(|status_code| status_code.is_none())
+        .count();
+    (modal_known_count >= malformed_count)
+        .then_some(modal_known_status)
+        .flatten()
 }
 
 /// Median of a non-empty slice of durations. Mutates input by sorting.
@@ -469,13 +494,6 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
         }));
     }
 
-    let mut durations: Vec<Duration> = samples
-        .iter()
-        .map(|(_, duration, _, _)| *duration)
-        .collect();
-    let max_duration = durations.iter().copied().max().unwrap_or_default();
-    let median = median_duration(&mut durations);
-
     // A response arriving last is not a representative baseline: one
     // transient gateway error or dynamic body can otherwise become the oracle
     // for every follow-up comparison. Use the modal status code and median body
@@ -484,27 +502,20 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
     // Prefer a known status code when it ties with malformed samples. A single
     // unparseable response must not erase an otherwise usable baseline and
     // disable all status-based follow-up comparisons.
-    let mut modal_known_status = None;
-    let mut modal_known_count = 0usize;
-    for status_code in observed_status_codes.iter().flatten() {
-        let count = observed_status_codes
-            .iter()
-            .filter(|candidate| **candidate == Some(*status_code))
-            .count();
-        if count > modal_known_count {
-            modal_known_status = Some(*status_code);
-            modal_known_count = count;
-        }
-    }
-    let malformed_count = observed_status_codes
+    let status_code = modal_status_code(&observed_status_codes);
+    let mut durations: Vec<Duration> = samples
         .iter()
-        .filter(|status_code| status_code.is_none())
-        .count();
-    let status_code = if modal_known_count >= malformed_count {
-        modal_known_status
-    } else {
-        None
-    };
+        .filter(|(_, _, sample_status, _)| *sample_status == status_code)
+        .map(|(_, duration, _, _)| *duration)
+        .collect();
+    if durations.is_empty() {
+        durations = samples
+            .iter()
+            .map(|(_, duration, _, _)| *duration)
+            .collect();
+    }
+    let max_duration = durations.iter().copied().max().unwrap_or_default();
+    let median = median_duration(&mut durations);
     let status = samples
         .iter()
         .find(|(_, _, sample_status, _)| *sample_status == status_code)
@@ -1576,13 +1587,18 @@ async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingCont
             params.use_tls,
         )
         .await;
-        let extra: Vec<Duration> = method_samples
-            .iter()
-            .filter_map(|sample| sample.as_ref().map(|sample| sample.duration))
-            .collect();
         let method_status_observations: Vec<Option<u16>> = method_samples
             .iter()
             .map(|sample| sample.as_ref().and_then(|sample| sample.status_code))
+            .collect();
+        let method_status_code = modal_status_code(&method_status_observations);
+        let extra: Vec<Duration> = method_samples
+            .iter()
+            .filter_map(|sample| {
+                let sample = sample.as_ref()?;
+                (method_status_code.is_none() || sample.status_code == method_status_code)
+                    .then_some(sample.duration)
+            })
             .collect();
         if method_status_observations.iter().any(Option::is_some) {
             attack_status_observations = method_status_observations;
