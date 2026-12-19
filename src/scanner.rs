@@ -240,9 +240,6 @@ struct BaselineMeasurement {
     /// full sample count instead of treating a lone surviving 408/504 as a
     /// majority after other probes fail.
     status_observations: Vec<Option<u16>>,
-    /// Status codes from successful transport responses, retained for
-    /// diagnostics and aggregate compatibility.
-    observed_status_codes: Vec<Option<u16>>,
 }
 
 /// One successful method-matched baseline response. The surrounding vector
@@ -502,7 +499,6 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
     let mut samples: Vec<(String, Duration, Option<u16>, usize)> =
         Vec::with_capacity(results.len());
     let mut status_observations = Vec::with_capacity(results.len());
-    let mut observed_status_codes = Vec::with_capacity(results.len());
     let mut last_error: Option<SmugglexError> = None;
 
     for result in results {
@@ -512,7 +508,6 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
                 let status_code = parse_status_code(status_line);
                 let body_length = response_body_length(&response);
                 status_observations.push(status_code);
-                observed_status_codes.push(status_code);
                 samples.push((status_line.to_string(), duration, status_code, body_length));
             }
             Err(e) => {
@@ -536,7 +531,7 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
     // Prefer a known status code when it ties with malformed samples. A single
     // unparseable response must not erase an otherwise usable baseline and
     // disable all status-based follow-up comparisons.
-    let status_code = modal_status_code(&observed_status_codes);
+    let status_code = modal_status_code(&status_observations);
     let mut durations: Vec<Duration> = if let Some(status_code) = status_code {
         samples
             .iter()
@@ -588,7 +583,6 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
         max_duration,
         body_length,
         status_observations,
-        observed_status_codes,
     })
 }
 
@@ -2844,9 +2838,9 @@ mod tests {
         ];
         let baseline = aggregate_baseline(results).expect("survivors should yield a baseline");
         assert_eq!(
-            baseline.observed_status_codes.len(),
-            2,
-            "only the successful probes contribute status codes"
+            baseline.status_observations.len(),
+            3,
+            "all baseline attempts contribute a status observation"
         );
         assert_eq!(baseline.status_code, Some(200));
     }
