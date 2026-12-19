@@ -1317,12 +1317,9 @@ kJ8CRz+khnaPy0Io4PLR\n\
     async fn timeout_during_tls_setup_is_not_a_response_timeout() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (_socket, _) = listener.accept().await.unwrap();
-            accepted_tx.send(()).unwrap();
-            let _ = release_rx.await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
         });
 
         let result = send_request_bytes(
@@ -1334,12 +1331,10 @@ kJ8CRz+khnaPy0Io4PLR\n\
             true,
         )
         .await;
-        accepted_rx.await.unwrap();
         assert!(
             matches!(result, Err(SmugglexError::RequestDeliveryTimeout(_))),
             "a stalled TLS handshake must not look like a response timeout"
         );
-        release_tx.send(()).unwrap();
         server.await.unwrap();
     }
 
@@ -1347,12 +1342,9 @@ kJ8CRz+khnaPy0Io4PLR\n\
     async fn timeout_waiting_for_response_remains_a_timeout() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (_socket, _) = listener.accept().await.unwrap();
-            accepted_tx.send(()).unwrap();
-            let _ = release_rx.await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
         });
 
         let result = send_request_bytes(
@@ -1364,12 +1356,10 @@ kJ8CRz+khnaPy0Io4PLR\n\
             false,
         )
         .await;
-        accepted_rx.await.unwrap();
         assert!(
             matches!(result, Err(SmugglexError::Timeout(_))),
             "a timeout after request delivery must remain a scan signal"
         );
-        release_tx.send(()).unwrap();
         server.await.unwrap();
     }
 
