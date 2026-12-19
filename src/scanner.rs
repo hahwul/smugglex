@@ -851,16 +851,15 @@ async fn observe_control_once(
                 is_connection_timeout: false,
             })
         }
-        Err(
-            SmugglexError::Timeout(_)
-            | SmugglexError::RequestDeliveryTimeout(_),
-        ) => Some(ControlObservation {
-            duration: Duration::from_secs(params.timeout),
-            status_code: None,
-            body_length: 0,
-            header_fingerprint: ResponseHeaderFingerprint::default(),
-            is_connection_timeout: true,
-        }),
+        Err(SmugglexError::Timeout(_) | SmugglexError::RequestDeliveryTimeout(_)) => {
+            Some(ControlObservation {
+                duration: Duration::from_secs(params.timeout),
+                status_code: None,
+                body_length: 0,
+                header_fingerprint: ResponseHeaderFingerprint::default(),
+                is_connection_timeout: true,
+            })
+        }
         Err(_) => None,
     }
 }
