@@ -245,6 +245,13 @@ struct BaselineMeasurement {
     observed_status_codes: Vec<Option<u16>>,
 }
 
+/// One successful method-matched baseline response. The surrounding vector
+/// retains failed attempts as `None` so status voting still uses every probe.
+struct MethodBaselineSample {
+    duration: Duration,
+    status_code: Option<u16>,
+}
+
 /// True when the majority of baseline responses are gateway-timeout codes (408/504).
 /// Used to suppress status-only smuggling signals on backends that naturally return those codes.
 /// A single transient timeout in baseline does NOT suppress the signal, which reduces false negatives.
@@ -360,10 +367,10 @@ fn is_content_length_header_name(name: &str) -> bool {
 /// Send `count` shape-matched baseline probes that mirror the attack method but
 /// carry no smuggling artifacts (Content-Length: 0, empty body). Used to
 /// augment the GET baseline so timing thresholds account for backend's natural
-/// per-method latency overhead. Returns the durations observed; failures are
-/// silently dropped (the augmentation is best-effort).
+/// per-method latency overhead. Failed attempts remain `None` for status
+/// voting, while successful response durations augment the timing threshold.
 #[allow(clippy::too_many_arguments)]
-async fn method_matched_baseline_durations(
+async fn method_matched_baseline_samples(
     host: &str,
     authority: &str,
     port: u16,
@@ -373,7 +380,7 @@ async fn method_matched_baseline_durations(
     timeout: u64,
     verbose: bool,
     use_tls: bool,
-) -> Vec<Duration> {
+) -> Vec<Option<MethodBaselineSample>> {
     let probe = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
         method, path, authority
@@ -385,7 +392,12 @@ async fn method_matched_baseline_durations(
     futures::future::join_all(futures)
         .await
         .into_iter()
-        .filter_map(|r| r.ok().map(|(_, d)| d))
+        .map(|result| {
+            result.ok().map(|(response, duration)| MethodBaselineSample {
+                status_code: parse_status_code(response.lines().next().unwrap_or_default()),
+                duration,
+            })
+        })
         .collect()
 }
 
@@ -425,8 +437,9 @@ async fn measure_baseline(
 /// dropped rather than aborting the whole measurement — discarding the
 /// surviving samples over a single transient failure would turn an otherwise
 /// viable check into a false negative. Only when *every* probe failed is an
-/// error returned, since there is then nothing to measure against. This mirrors
-/// the best-effort behavior of `method_matched_baseline_durations`.
+/// error returned, since there is then nothing to measure against. Failed
+/// attempts remain visible in `status_observations` even though they do not
+/// contribute timing samples.
 fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<BaselineMeasurement> {
     let mut samples: Vec<(String, Duration, Option<u16>, usize)> =
         Vec::with_capacity(results.len());
@@ -1493,6 +1506,9 @@ type VulnerabilityFinding = (
 /// Baseline timing measurement together with the derived anomaly threshold.
 struct TimingContext {
     baseline: BaselineMeasurement,
+    /// Status observations matching the attack method when those probes
+    /// produced parseable responses; otherwise the ordinary GET baseline.
+    attack_status_observations: Vec<Option<u16>>,
     /// Milliseconds at or above which an attack response is timing-anomalous.
     timing_threshold: u128,
     /// Whether per-request baseline variance is large enough to demote
@@ -1516,6 +1532,7 @@ async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingCont
         .and_then(|payload| payload_authority(payload))
         .unwrap_or(params.host);
     let baseline = measure_baseline(params, authority).await?;
+    let mut attack_status_observations = baseline.status_observations.clone();
 
     let attack_method = params
         .attack_requests
@@ -1525,7 +1542,7 @@ async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingCont
     let mut max_baseline = baseline.max_duration;
     let mut median_baseline = baseline.duration;
     if attack_method != "GET" && !attack_method.is_empty() {
-        let extra = method_matched_baseline_durations(
+        let method_samples = method_matched_baseline_samples(
             params.host,
             authority,
             params.port,
@@ -1537,6 +1554,17 @@ async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingCont
             params.use_tls,
         )
         .await;
+        let extra: Vec<Duration> = method_samples
+            .iter()
+            .filter_map(|sample| sample.as_ref().map(|sample| sample.duration))
+            .collect();
+        let method_status_observations: Vec<Option<u16>> = method_samples
+            .iter()
+            .map(|sample| sample.as_ref().and_then(|sample| sample.status_code))
+            .collect();
+        if method_status_observations.iter().any(Option::is_some) {
+            attack_status_observations = method_status_observations;
+        }
         if !extra.is_empty() {
             if let Some(extra_max) = extra.iter().copied().max()
                 && extra_max > max_baseline
@@ -1557,6 +1585,7 @@ async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingCont
 
     Ok(TimingContext {
         baseline,
+        attack_status_observations,
         timing_threshold,
         baseline_noisy,
     })
@@ -1626,6 +1655,7 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
 
     let TimingContext {
         baseline,
+        attack_status_observations,
         timing_threshold,
         baseline_noisy,
     } = establish_timing_context(&params).await?;
@@ -1667,7 +1697,7 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
             verbose: params.verbose,
             use_tls: params.use_tls,
             timing_threshold,
-            baseline_status_codes: &baseline.status_observations,
+            baseline_status_codes: &attack_status_observations,
         };
 
         match check_single_payload(&payload_params).await {
