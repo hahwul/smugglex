@@ -235,6 +235,13 @@ struct BaselineMeasurement {
     /// Median semantic response body length for the representative status.
     /// Used by follow-up probes to detect post-attack body divergence.
     body_length: usize,
+    /// One status observation per attempted baseline request. Failed or
+    /// malformed responses remain `None` so timeout-status voting uses the
+    /// full sample count instead of treating a lone surviving 408/504 as a
+    /// majority after other probes fail.
+    status_observations: Vec<Option<u16>>,
+    /// Status codes from successful transport responses, retained for
+    /// diagnostics and aggregate compatibility.
     observed_status_codes: Vec<Option<u16>>,
 }
 
@@ -423,6 +430,7 @@ async fn measure_baseline(
 fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<BaselineMeasurement> {
     let mut samples: Vec<(String, Duration, Option<u16>, usize)> =
         Vec::with_capacity(results.len());
+    let mut status_observations = Vec::with_capacity(results.len());
     let mut observed_status_codes = Vec::with_capacity(results.len());
     let mut last_error: Option<SmugglexError> = None;
 
@@ -432,10 +440,14 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
                 let status_line = response.lines().next().unwrap_or("");
                 let status_code = parse_status_code(status_line);
                 let body_length = response_body_length(&response);
+                status_observations.push(status_code);
                 observed_status_codes.push(status_code);
                 samples.push((status_line.to_string(), duration, status_code, body_length));
             }
-            Err(e) => last_error = Some(e),
+            Err(e) => {
+                status_observations.push(None);
+                last_error = Some(e);
+            }
         }
     }
 
@@ -503,6 +515,7 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
         duration: median,
         max_duration,
         body_length,
+        status_observations,
         observed_status_codes,
     })
 }
@@ -1574,7 +1587,7 @@ async fn attempt_second_request_desync(
         verbose: params.verbose,
         use_tls: params.use_tls,
         timing_threshold,
-        baseline_status_codes: &baseline.observed_status_codes,
+        baseline_status_codes: &baseline.status_observations,
     };
     let followup = probe_second_request_desync(&payload_params, params.path, baseline).await?;
 
@@ -1654,7 +1667,7 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
             verbose: params.verbose,
             use_tls: params.use_tls,
             timing_threshold,
-            baseline_status_codes: &baseline.observed_status_codes,
+            baseline_status_codes: &baseline.status_observations,
         };
 
         match check_single_payload(&payload_params).await {
