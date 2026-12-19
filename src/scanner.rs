@@ -34,11 +34,10 @@ pub const BASELINE_NOISE_BUFFER_MS: u128 = 500;
 /// control takes nearly as long as the attack, the slowness was not caused by
 /// the smuggling artifacts and the finding is rejected as a false positive.
 pub const CONTROL_SIMILARITY_PCT: u128 = 60;
-/// Number of differential control samples to send. The maximum observed control
-/// duration is compared against the attack — using max (rather than median) is
-/// conservative against control flukes that would otherwise let an FP slip
-/// through.
-pub const CONTROL_SAMPLES: usize = 2;
+/// Number of differential control samples to send. Three observations let the
+/// scanner distinguish a repeatable slow control from one transient timeout
+/// without letting that outlier suppress a real finding.
+pub const CONTROL_SAMPLES: usize = 3;
 /// Body-size ratio (smaller_len * 100 / larger_len) at or below which the attack
 /// and control responses are considered structurally different. A large body
 /// divergence is a strong smuggling signal that overrides the timing/status
@@ -613,6 +612,7 @@ struct ConfirmationResult {
 /// attack payload used to validate that the detected anomaly is caused by the
 /// smuggling artifacts themselves, not by the backend's general behavior for
 /// requests of this shape.
+#[derive(Clone)]
 struct ControlObservation {
     duration: Duration,
     status_code: Option<u16>,
@@ -808,10 +808,11 @@ async fn observe_control_once(
 }
 
 /// Send `CONTROL_SAMPLES` control requests and aggregate them conservatively:
-/// duration is the MAX (worst case favors FP rejection of borderline detections),
-/// structural fields come from the fastest known non-5xx sample, and connection
-/// timeout is set if ANY sample timed out. A 408/504 from ANY control sample is
-/// retained as the status so matching timeout detections are rejected too.
+/// duration is the median of non-timeout responses unless connection timeouts
+/// form a majority, structural fields come from the fastest known non-5xx
+/// sample, and a timeout status is retained only when it forms a majority of
+/// all requested samples. This keeps a single transient control failure from
+/// suppressing a repeatable attack signal.
 ///
 /// Multiple samples protect against single-control flukes (a transient fast
 /// response that would otherwise let a real FP slip through) at the cost of one
@@ -829,23 +830,43 @@ async fn observe_control(
     if samples.is_empty() {
         return None;
     }
-    let worst_idx = samples
+    let connection_timeout_count = samples.iter().filter(|s| s.is_connection_timeout).count();
+    let connection_timeout_majority = connection_timeout_count * 2 > CONTROL_SAMPLES;
+    let mut durations: Vec<Duration> = samples
         .iter()
-        .enumerate()
-        .max_by_key(|(_, s)| s.duration)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+        .filter(|sample| connection_timeout_majority || !sample.is_connection_timeout)
+        .map(|sample| sample.duration)
+        .collect();
+    if durations.is_empty() {
+        return None;
+    }
+    let duration = median_duration(&mut durations);
     let structural_idx = control_structure_index(&samples);
-    let any_timeout = samples.iter().any(|s| s.is_connection_timeout);
-    let worst = &samples[worst_idx];
-    let structural = &samples[structural_idx];
-    let status_code = control_status_code(&samples, structural_idx);
+    let structural = samples[structural_idx].clone();
+    let timeout_status_count = samples
+        .iter()
+        .filter(|sample| matches!(sample.status_code, Some(408 | 504)))
+        .count();
+    let status_samples: Vec<ControlObservation> = if timeout_status_count * 2 > CONTROL_SAMPLES {
+        samples
+    } else {
+        samples
+            .into_iter()
+            .filter(|sample| !matches!(sample.status_code, Some(408 | 504)))
+            .collect()
+    };
+    let status_code = if status_samples.is_empty() {
+        None
+    } else {
+        let status_idx = control_structure_index(&status_samples);
+        control_status_code(&status_samples, status_idx)
+    };
     Some(ControlObservation {
-        duration: worst.duration,
+        duration,
         status_code,
         body_length: structural.body_length,
-        header_fingerprint: structural.header_fingerprint.clone(),
-        is_connection_timeout: any_timeout,
+        header_fingerprint: structural.header_fingerprint,
+        is_connection_timeout: connection_timeout_majority,
     })
 }
 
@@ -1190,9 +1211,10 @@ fn control_indicates_false_positive(
         return false;
     }
 
-    // Connection-level timeout on the control too → backend cannot handle the
-    // request shape at all, irrespective of smuggling tricks.
-    if attack.is_connection_timeout && control.is_connection_timeout {
+    // A majority of connection-level control timeouts means this request shape
+    // is not reliably served without the smuggling artifacts. Do not treat one
+    // attack timeout as differential evidence against that baseline.
+    if control.is_connection_timeout {
         return true;
     }
 
