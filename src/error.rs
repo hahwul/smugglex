@@ -48,7 +48,11 @@ impl fmt::Display for SmugglexError {
                 )
             }
             SmugglexError::RequestDeliveryTimeout(msg) => {
-                write!(f, "Request delivery timed out before response wait: {}", msg)
+                write!(
+                    f,
+                    "Request delivery timed out before response wait: {}",
+                    msg
+                )
             }
             SmugglexError::InvalidInput(msg) => write!(f, "Invalid input: {}", msg),
         }
