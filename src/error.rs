@@ -14,6 +14,9 @@ pub enum SmugglexError {
     Json(String),
     /// Timeout errors
     Timeout(String),
+    /// Timeout before the complete request was sent, so no response timeout
+    /// can be attributed to the request.
+    RequestDeliveryTimeout(String),
     /// Invalid input parameters
     InvalidInput(String),
 }
@@ -43,6 +46,9 @@ impl fmt::Display for SmugglexError {
                     "Timeout: {} (try increasing timeout with -t option)",
                     msg
                 )
+            }
+            SmugglexError::RequestDeliveryTimeout(msg) => {
+                write!(f, "Request delivery timed out before response wait: {}", msg)
             }
             SmugglexError::InvalidInput(msg) => write!(f, "Invalid input: {}", msg),
         }

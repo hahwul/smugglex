@@ -103,6 +103,8 @@ struct VulnerabilityInfo {
     /// (Content-Type, Server, Content-Length value). Compared between attack
     /// and control as an orthogonal divergence signal alongside body length.
     header_fingerprint: ResponseHeaderFingerprint,
+    /// Whether the full request was sent but no response arrived before the
+    /// read timeout. Connect and write timeouts are not detection signals.
     is_connection_timeout: bool,
 }
 
@@ -849,7 +851,10 @@ async fn observe_control_once(
                 is_connection_timeout: false,
             })
         }
-        Err(SmugglexError::Timeout(_)) => Some(ControlObservation {
+        Err(
+            SmugglexError::Timeout(_)
+            | SmugglexError::RequestDeliveryTimeout(_),
+        ) => Some(ControlObservation {
             duration: Duration::from_secs(params.timeout),
             status_code: None,
             body_length: 0,
@@ -861,8 +866,8 @@ async fn observe_control_once(
 }
 
 /// Send `CONTROL_SAMPLES` control requests and aggregate them conservatively:
-/// duration is the median of non-timeout responses unless connection timeouts
-/// form a majority, body/header fields come from the modal known non-5xx status,
+/// duration is the median of responses unless transport timeouts form a
+/// majority, body/header fields come from the modal known non-5xx status,
 /// and a timeout status is retained only when it forms a majority of all
 /// requested samples. This keeps a single transient control failure from
 /// suppressing a repeatable attack signal.
@@ -883,11 +888,11 @@ async fn observe_control(
     if samples.is_empty() {
         return None;
     }
-    let connection_timeout_count = samples.iter().filter(|s| s.is_connection_timeout).count();
-    let connection_timeout_majority = connection_timeout_count * 2 > CONTROL_SAMPLES;
+    let transport_timeout_count = samples.iter().filter(|s| s.is_connection_timeout).count();
+    let transport_timeout_majority = transport_timeout_count * 2 > CONTROL_SAMPLES;
     let mut durations: Vec<Duration> = samples
         .iter()
-        .filter(|sample| connection_timeout_majority || !sample.is_connection_timeout)
+        .filter(|sample| transport_timeout_majority || !sample.is_connection_timeout)
         .map(|sample| sample.duration)
         .collect();
     if durations.is_empty() {
@@ -925,7 +930,7 @@ async fn observe_control(
         status_code,
         body_length,
         header_fingerprint,
-        is_connection_timeout: connection_timeout_majority,
+        is_connection_timeout: transport_timeout_majority,
     })
 }
 
@@ -1094,8 +1099,8 @@ async fn observe_followup_divergence(
                     diverging += 1;
                 }
             }
-            // A follow-up *timeout* is counted toward the total (a probe was
-            // sent and observed) but NOT toward divergence. On a uniformly slow
+            // A follow-up response timeout is counted toward the total (the
+            // request was sent and observed) but NOT toward divergence. On a uniformly slow
             // backend every follow-up times out; counting those as divergence
             // would let `has_corroborated_divergence` (a majority rule) trip and
             // override the control-based false-positive verdict — promoting a
@@ -1316,9 +1321,9 @@ fn control_indicates_false_positive(
         return false;
     }
 
-    // A majority of connection-level control timeouts means this request shape
-    // is not reliably served without the smuggling artifacts. Do not treat one
-    // attack timeout as differential evidence against that baseline.
+    // A majority of control transport timeouts leaves no reliable response to
+    // compare. Do not treat one attack timeout as differential evidence against
+    // that unavailable baseline.
     if control.is_connection_timeout {
         return true;
     }
@@ -1363,12 +1368,12 @@ fn is_status_only(info: &VulnerabilityInfo, timing_threshold: u128) -> bool {
 
 /// Whether a confirmation retry reproduced the SAME anomaly signal as the
 /// initial detection. Each category requires its own signal to recur:
-/// - timing-initial: a timing anomaly that is NOT a connection timeout. A
-///   transport timeout has duration == the full timeout (so it trivially clears
-///   the threshold) yet is a different signal — counting it would confirm a
-///   merely-overloaded backend as a timing finding.
+/// - timing-initial: a timing anomaly that is NOT a response-wait timeout. A
+///   response-wait timeout has duration == the full timeout (so it trivially
+///   clears the threshold) yet is a different signal — counting it would
+///   confirm a merely-overloaded backend as a timing finding.
 /// - status-only-initial: a status-only (408/504 without timing anomaly) retry.
-/// - connection-timeout-initial: a connection timeout.
+/// - response-timeout-initial: the request was sent but the response stalled.
 fn retry_reproduces_initial(
     initial_is_timeout: bool,
     initial_is_status_only: bool,
@@ -1408,17 +1413,17 @@ async fn confirm_vulnerability(
     let mut durations = Vec::with_capacity(CONFIRMATION_RETRIES);
     // A retry only counts toward "reproduced" when it fires via the SAME signal
     // as the initial detection — not merely *some* signal. This matters for the
-    // timing category too: a connection-timeout retry has duration == the full
-    // timeout (so it trivially clears the timing threshold) but is a transport
-    // failure, not the timing anomaly we detected. Counting such foreign-signal
+    // timing category too: a response-timeout retry has duration == the full
+    // timeout (so it trivially clears the timing threshold) but is a different
+    // signal, not the timing anomaly we detected. Counting such foreign-signal
     // retries would silently promote a merely-overloaded backend to a confirmed,
     // high-confidence timing finding.
     let mut matching_retries = 0usize;
     for _ in 0..CONFIRMATION_RETRIES {
         if let Ok(Some(info)) = check_single_payload(params).await {
             // Only same-signal retries count toward confirmation AND feed the
-            // reported median duration. A foreign-signal retry (e.g. a transport
-            // connection timeout during a timing confirmation) has duration ==
+            // reported median duration. A foreign-signal retry (e.g. a response
+            // timeout during a timing confirmation) has duration ==
             // the full timeout; collecting it would inflate the latency the
             // finding reports (and its confidence) even though it did not
             // reproduce the detected signal.
@@ -2296,9 +2301,9 @@ mod tests {
     }
 
     #[test]
-    fn timing_initial_not_reproduced_by_connection_timeout() {
+    fn timing_initial_not_reproduced_by_response_timeout() {
         // Regression: a timing-initial detection must NOT be confirmed by a
-        // connection-timeout retry. The timeout's duration (== full timeout)
+        // response-timeout retry. The timeout's duration (== full timeout)
         // trivially clears the threshold, but it is a different signal; counting
         // it would confirm a merely-overloaded backend as a timing finding.
         let threshold = 1000u128; // ms; MIN_DELAY_MS also applies
@@ -2320,7 +2325,7 @@ mod tests {
             threshold
         ));
 
-        // connection-timeout-initial: only a timeout retry reproduces
+        // response-timeout-initial: only a timeout retry reproduces
         assert!(retry_reproduces_initial(
             true,
             false,
@@ -2371,7 +2376,7 @@ mod tests {
             ),
             threshold
         ));
-        // connection timeout is never status-only
+        // response timeout is never status-only
         assert!(!is_status_only(&info(60_000, Some(504), true), threshold));
         // non-gateway status is never status-only
         assert!(!is_status_only(&info(10, Some(200), false), threshold));

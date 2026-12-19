@@ -1005,14 +1005,36 @@ pub async fn send_request_bytes(
     let start = Instant::now();
     let timeout_dur = Duration::from_secs(timeout);
 
-    let result = tokio::time::timeout(timeout_dur, async {
+    // A timeout is a desync signal only after the full request reached the
+    // response-reading phase. Connection setup or partial request writes can
+    // stall for unrelated reasons and must not be promoted to findings.
+    let mut request_fully_sent = false;
+    let outcome = tokio::time::timeout(timeout_dur, async {
         let mut stream = get_stream(host, port, use_tls).await?;
         stream.write_all(request).await?;
+        request_fully_sent = true;
         // Read exactly one final HTTP/1.x response, skipping informational
         // responses such as 100 Continue.
         read_one_final_response_for(&mut *stream, is_head_request(request)).await
     })
-    .await??;
+    .await;
+    let result = match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(SmugglexError::Timeout(message))) if !request_fully_sent => {
+            return Err(SmugglexError::RequestDeliveryTimeout(message));
+        }
+        Ok(Err(error)) => return Err(error),
+        Err(_) if request_fully_sent => {
+            return Err(SmugglexError::Timeout(
+                "request timed out waiting for a response".to_string(),
+            ));
+        }
+        Err(_) => {
+            return Err(SmugglexError::RequestDeliveryTimeout(
+                "request timed out before all bytes were sent".to_string(),
+            ));
+        }
+    };
 
     let response_str = bytes_to_string(result);
 
