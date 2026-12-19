@@ -849,9 +849,9 @@ async fn observe_control_once(
 
 /// Send `CONTROL_SAMPLES` control requests and aggregate them conservatively:
 /// duration is the median of non-timeout responses unless connection timeouts
-/// form a majority, structural fields come from the fastest known non-5xx
-/// sample, and a timeout status is retained only when it forms a majority of
-/// all requested samples. This keeps a single transient control failure from
+/// form a majority, body/header fields come from the modal known non-5xx status,
+/// and a timeout status is retained only when it forms a majority of all
+/// requested samples. This keeps a single transient control failure from
 /// suppressing a repeatable attack signal.
 ///
 /// Multiple samples protect against single-control flukes (a transient fast
@@ -881,8 +881,14 @@ async fn observe_control(
         return None;
     }
     let duration = median_duration(&mut durations);
-    let structural_idx = control_structure_index(&samples);
-    let structural = samples[structural_idx].clone();
+    let structural_samples = control_structure_samples(&samples);
+    let mut body_lengths: Vec<usize> = structural_samples
+        .iter()
+        .map(|sample| sample.body_length)
+        .collect();
+    body_lengths.sort_unstable();
+    let body_length = body_lengths[body_lengths.len() / 2];
+    let header_fingerprint = modal_control_header_fingerprint(&structural_samples);
     let timeout_status_count = samples
         .iter()
         .filter(|sample| matches!(sample.status_code, Some(408 | 504)))
@@ -904,10 +910,58 @@ async fn observe_control(
     Some(ControlObservation {
         duration,
         status_code,
-        body_length: structural.body_length,
-        header_fingerprint: structural.header_fingerprint,
+        body_length,
+        header_fingerprint,
         is_connection_timeout: connection_timeout_majority,
     })
+}
+
+/// Select the response cohort representing normal control behavior: prefer
+/// the modal known non-5xx status, then all known non-5xx responses, and only
+/// fall back to every sample when no such response exists.
+fn control_structure_samples(samples: &[ControlObservation]) -> Vec<&ControlObservation> {
+    let statuses: Vec<Option<u16>> = samples.iter().map(|sample| sample.status_code).collect();
+    if let Some(status_code) = modal_status_code(&statuses)
+        && status_code < 500
+    {
+        let matching: Vec<&ControlObservation> = samples
+            .iter()
+            .filter(|sample| sample.status_code == Some(status_code))
+            .collect();
+        if !matching.is_empty() {
+            return matching;
+        }
+    }
+
+    let non_server_errors: Vec<&ControlObservation> = samples
+        .iter()
+        .filter(|sample| sample.status_code.is_some_and(|code| code < 500))
+        .collect();
+    if non_server_errors.is_empty() {
+        samples.iter().collect()
+    } else {
+        non_server_errors
+    }
+}
+
+/// Choose the most common control header fingerprint. With ties, preserve the
+/// first observed shape to keep selection deterministic.
+fn modal_control_header_fingerprint(
+    samples: &[&ControlObservation],
+) -> ResponseHeaderFingerprint {
+    let mut selected = None;
+    let mut selected_count = 0usize;
+    for sample in samples {
+        let count = samples
+            .iter()
+            .filter(|candidate| candidate.header_fingerprint == sample.header_fingerprint)
+            .count();
+        if count > selected_count {
+            selected = Some(&sample.header_fingerprint);
+            selected_count = count;
+        }
+    }
+    selected.cloned().unwrap_or_default()
 }
 
 fn control_structure_index(samples: &[ControlObservation]) -> usize {
