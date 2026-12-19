@@ -271,6 +271,7 @@ fn baseline_majority_timeout(baseline_status_codes: &[Option<u16>]) -> bool {
 fn modal_status_code(status_codes: &[Option<u16>]) -> Option<u16> {
     let mut modal_known_status = None;
     let mut modal_known_count = 0usize;
+    let mut tied_known_status = false;
     for status_code in status_codes.iter().flatten() {
         let count = status_codes
             .iter()
@@ -279,7 +280,13 @@ fn modal_status_code(status_codes: &[Option<u16>]) -> Option<u16> {
         if count > modal_known_count {
             modal_known_status = Some(*status_code);
             modal_known_count = count;
+            tied_known_status = false;
+        } else if count == modal_known_count && modal_known_status != Some(*status_code) {
+            tied_known_status = true;
         }
+    }
+    if tied_known_status {
+        return None;
     }
     let malformed_count = status_codes
         .iter()
@@ -532,11 +539,18 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
     // unparseable response must not erase an otherwise usable baseline and
     // disable all status-based follow-up comparisons.
     let status_code = modal_status_code(&observed_status_codes);
-    let mut durations: Vec<Duration> = samples
-        .iter()
-        .filter(|(_, _, sample_status, _)| *sample_status == status_code)
-        .map(|(_, duration, _, _)| *duration)
-        .collect();
+    let mut durations: Vec<Duration> = if let Some(status_code) = status_code {
+        samples
+            .iter()
+            .filter(|(_, _, sample_status, _)| *sample_status == Some(status_code))
+            .map(|(_, duration, _, _)| *duration)
+            .collect()
+    } else {
+        samples
+            .iter()
+            .map(|(_, duration, _, _)| *duration)
+            .collect()
+    };
     if durations.is_empty() {
         durations = samples
             .iter()
@@ -545,16 +559,24 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
     }
     let max_duration = durations.iter().copied().max().unwrap_or_default();
     let median = median_duration(&mut durations);
-    let status = samples
-        .iter()
-        .find(|(_, _, sample_status, _)| *sample_status == status_code)
+    let status = status_code
+        .and_then(|status_code| {
+            samples
+                .iter()
+                .find(|(_, _, sample_status, _)| *sample_status == Some(status_code))
+        })
+        .or_else(|| samples.first())
         .map(|(status, _, _, _)| status.clone())
         .unwrap_or_default();
-    let mut body_lengths: Vec<usize> = samples
-        .iter()
-        .filter(|(_, _, sample_status, _)| *sample_status == status_code)
-        .map(|(_, _, _, length)| *length)
-        .collect();
+    let mut body_lengths: Vec<usize> = if let Some(status_code) = status_code {
+        samples
+            .iter()
+            .filter(|(_, _, sample_status, _)| *sample_status == Some(status_code))
+            .map(|(_, _, _, length)| *length)
+            .collect()
+    } else {
+        samples.iter().map(|(_, _, _, length)| *length).collect()
+    };
     if body_lengths.is_empty() {
         body_lengths = samples.iter().map(|(_, _, _, length)| *length).collect();
     }
