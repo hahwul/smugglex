@@ -384,6 +384,21 @@ fn is_transfer_encoding_header_name(name: &str) -> bool {
             && normalized.len() == "transferencoding".len() + 1)
 }
 
+/// Detect a Transfer-Encoding field in a possibly malformed header line.
+/// Some corpus cases use bare CR as a line separator or split the field name
+/// from its colon across a folded line; inspect both the literal name and
+/// CR-separated fragments so the differential control can remove the artifact.
+fn header_line_contains_transfer_encoding(line: &str) -> bool {
+    let literal_name = line.split_once(':').map_or(line, |(name, _)| name);
+    is_transfer_encoding_header_name(literal_name)
+        || line.split('\r').any(|fragment| {
+            let name = fragment
+                .split_once(':')
+                .map_or(fragment, |(name, _)| name);
+            is_transfer_encoding_header_name(name)
+        })
+}
+
 fn is_content_length_header_name(name: &str) -> bool {
     normalized_header_name(name) == "contentlength"
 }
@@ -660,10 +675,9 @@ fn payload_eligible_for_control(payload: &[u8]) -> bool {
     // Inspect header names rather than searching the whole header block so a
     // path or an unrelated `X-Transfer-Encoding` header cannot opt a payload
     // into a misleading control comparison.
-    head.lines().skip(1).any(|line| {
-        line.split_once(':')
-            .is_some_and(|(name, _)| is_transfer_encoding_header_name(name))
-    })
+    head.lines()
+        .skip(1)
+        .any(header_line_contains_transfer_encoding)
 }
 
 /// Maximum bytes of synthetic body padding emitted by the control request.
@@ -724,13 +738,19 @@ pub(crate) fn build_control_request(payload: &[u8]) -> String {
         }
         skip_continuation = false;
 
+        if header_line_contains_transfer_encoding(line) {
+            // The line may contain a bare-CR or folded Transfer-Encoding
+            // spelling. Drop the entire malformed field to keep the control
+            // from accidentally preserving the parser discrepancy.
+            skip_continuation = true;
+            continue;
+        }
+
         let Some((header_name, _)) = line.split_once(':') else {
             kept.push(line.to_string());
             continue;
         };
-        if is_transfer_encoding_header_name(header_name)
-            || is_content_length_header_name(header_name)
-        {
+        if is_content_length_header_name(header_name) {
             // Drop folded continuation lines belonging to this framing header
             // as well; retaining one would leave an invalid fragment in the
             // supposedly benign control request.
