@@ -36,7 +36,10 @@
       document.body.classList.add("nav-open");
       navToggle.setAttribute("aria-expanded", "true");
       var firstLink = navPanel.querySelector("a");
-      if (firstLink) firstLink.focus();
+      if (firstLink) {
+        navPanel.scrollTop = 0;
+        firstLink.focus({ preventScroll: true });
+      }
     }
   };
   window.closeNav = function (restoreToggleFocus = false) {
@@ -133,13 +136,45 @@
       if (samePath(p, here)) {
         a.classList.add("active");
         a.setAttribute("aria-current", "page");
+      } else if (a.closest(".nav-links") && here.startsWith(p)) {
+        a.classList.add("active");
+        a.setAttribute("aria-current", "location");
       }
     });
+  }
+
+  /* Keep wide tables and code keyboard-scrollable without tab stops on short blocks. */
+  function initScrollRegions() {
+    document.querySelectorAll(".prose table").forEach(function (table) {
+      var wrapper = document.createElement("div");
+      wrapper.className = "table-scroll";
+      table.before(wrapper);
+      wrapper.appendChild(table);
+    });
+
+    var regions = document.querySelectorAll(".table-scroll, .prose pre > code");
+    if (!regions.length) return;
+
+    function updateFocus(region) {
+      if (region.scrollWidth > region.clientWidth) region.tabIndex = 0;
+      else region.removeAttribute("tabindex");
+    }
+
+    if (!window.ResizeObserver) {
+      regions.forEach(function (region) { region.tabIndex = 0; });
+      return;
+    }
+    var observer = new ResizeObserver(function (entries) {
+      entries.forEach(function (entry) { updateFocus(entry.target); });
+    });
+    regions.forEach(function (region) { observer.observe(region); });
+    document.fonts.ready.then(function () { regions.forEach(updateFocus); });
   }
 
   /* ---------- Wiring ---------- */
   function ready() {
     initReveal();
+    initScrollRegions();
     initCodeCopy();
     initActive();
     if (!navToggle || !navPanel) return;

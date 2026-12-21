@@ -1,0 +1,37 @@
+<a class="skip-link" href="#main">Skip to content</a>
+{% include "icons.html" %}
+<nav class="nav" aria-label="Main">
+  <a href="{{ base_url }}/" class="brand">
+    <img src="{{ base_url }}/images/logo-single.png" alt="">
+    <span class="name">smuggle<b>x</b></span>
+  </a>
+  <div class="nav-links" id="navLinks">
+    <a href="{{ base_url }}/usage/">Documentation</a>
+    <a href="{{ base_url }}/checks/">Checks</a>
+    <a href="{{ base_url }}/advanced/">Advanced</a>
+  </div>
+  <div class="nav-right">
+    <button type="button" class="search-trigger" aria-haspopup="dialog" aria-controls="searchDialog" aria-keyshortcuts="Control+K Meta+K" title="Search" aria-label="Search docs">
+      <svg class="ico"><use href="#i-search"/></svg>
+      <span>Search docs</span>
+      <kbd aria-hidden="true">Ctrl/&#8984; K</kbd>
+    </button>
+    <a href="https://github.com/hahwul/smugglex" target="_blank" rel="noopener" aria-label="GitHub">
+      <svg class="ico"><use href="#i-github"/></svg>
+      <span>GitHub <svg class="ico"><use href="#i-arrow-up-right"/></svg></span>
+    </a>
+  </div>
+  <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false" onclick="toggleNav()"><svg class="ico"><use href="#i-menu"/></svg></button>
+</nav>
+<div class="nav-scrim" onclick="closeNav(true)"></div>
+<dialog class="search-dialog" id="searchDialog" aria-label="Search documentation" data-index-url="{{ base_url }}/search.json">
+  <div class="search-modal">
+    <div class="search-input-wrap">
+      <svg class="ico"><use href="#i-search"/></svg>
+      <input type="text" id="searchInput" placeholder="Search documentation..." autocomplete="off" aria-label="Search documentation" autofocus>
+      <form method="dialog"><button type="submit" aria-label="Close search" title="Close search">Esc</button></form>
+    </div>
+    <div class="search-status" id="searchStatus" role="status"></div>
+    <div class="search-results" id="searchResults"></div>
+  </div>
+</dialog>
