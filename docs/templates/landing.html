@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="{{ page.description }}">
-  <meta name="theme-color" content="#08090b">
+  <meta name="theme-color" content="#090b0b">
   <title>smugglex - HTTP Request Smuggling Scanner</title>
   <meta property="og:type" content="website">
   <meta property="og:title" content="smugglex - HTTP Request Smuggling Scanner">
@@ -22,45 +22,41 @@
   <link rel="stylesheet" href="{{ base_url }}/css/style.css">
 </head>
 <body data-page="home">
-<a class="skip-link" href="#main">Skip to content</a>
-{% include "icons.html" %}
-
-<nav class="nav nav-landing">
-  <a href="{{ base_url }}/" class="brand">
-    <img src="{{ base_url }}/images/logo-single.png" alt="">
-    <span class="name">smuggle<b>x</b></span>
-  </a>
-  <div class="nav-links" id="navLinks">
-    <a href="{{ base_url }}/usage/">Docs</a>
-    <a href="{{ base_url }}/checks/">Checks</a>
-    <a href="{{ base_url }}/advanced/">Advanced</a>
-  </div>
-  <div class="nav-right">
-    <a href="https://github.com/hahwul/smugglex" target="_blank" rel="noopener" aria-label="GitHub"><svg class="ico" style="font-size:1.25rem"><use href="#i-github"/></svg></a>
-    <a href="{{ base_url }}/usage/" class="btn btn-sm">Get started</a>
-  </div>
-  <button type="button" class="nav-toggle" aria-label="Toggle menu" aria-expanded="false" onclick="toggleNav()"><svg class="ico"><use href="#i-menu"/></svg></button>
-</nav>
-<div class="nav-scrim" onclick="closeNav(true)"></div>
+{% include "navigation.html" %}
 
 <main class="landing" id="main" tabindex="-1">
-
-  <!-- HERO -->
-  <header class="hero wrap">
+  <header class="hero">
     <div class="hero-copy">
-      <span class="eyebrow reveal">HTTP desync scanner</span>
-      <h1 class="reveal" style="--d:.05s">Scan for HTTP request <span class="venom">smuggling</span></h1>
-      <p class="lede reveal" style="--d:.12s">smugglex checks whether front-end and back-end servers agree on where one HTTP request ends and the next begins.</p>
-      <div class="hero-cta reveal" style="--d:.18s">
-        <a href="{{ base_url }}/usage/" class="btn btn-primary">Get started <svg class="ico"><use href="#i-arrow-right"/></svg></a>
+      <span class="eyebrow">Open source · Written in Rust</span>
+      <h1>HTTP request<br> <span class="venom">smuggling</span></h1>
+      <p class="lede">The smugglex scanner checks whether servers agree on where one HTTP request ends and the next begins.</p>
+      <div class="hero-cta">
+        <a href="{{ base_url }}/usage/" class="btn btn-primary">Read the docs <svg class="ico"><use href="#i-arrow-right"/></svg></a>
         <a href="https://github.com/hahwul/smugglex" target="_blank" rel="noopener" class="btn btn-ghost"><svg class="ico"><use href="#i-github"/></svg> View on GitHub</a>
       </div>
     </div>
-    <div class="hero-art reveal" style="--d:.1s" aria-hidden="true">
-      <div class="ring"></div>
-      <img class="serpent" src="{{ base_url }}/images/logo-single.png" alt="">
+    <div class="hero-art" aria-hidden="true">
+      <img src="{{ base_url }}/images/signal-660.webp" alt="" width="660" height="590"
+           srcset="{{ base_url }}/images/signal-660.webp 660w, {{ base_url }}/images/signal-1320.webp 1320w"
+           sizes="(max-width: 740px) 86vw, (max-width: 1500px) 47vw, 700px" fetchpriority="high">
+      <span>Fig. 01 &nbsp; / &nbsp; Desync</span>
     </div>
   </header>
+
+  <nav class="guide wrap" aria-label="Explore smugglex">
+    <a href="#features">
+      <span class="eyebrow"><svg class="ico"><use href="#i-pulse"/></svg>Overview</span>
+      <span>Features <svg class="ico"><use href="#i-arrow-right"/></svg></span>
+    </a>
+    <a href="{{ base_url }}/usage/">
+      <span class="eyebrow"><svg class="ico"><use href="#i-stack"/></svg>Documentation</span>
+      <span>Browse the docs <svg class="ico"><use href="#i-arrow-right"/></svg></span>
+    </a>
+    <a href="https://github.com/hahwul/smugglex" target="_blank" rel="noopener">
+      <span class="eyebrow"><svg class="ico"><use href="#i-branch"/></svg>Project</span>
+      <span>Open source <svg class="ico"><use href="#i-arrow-up-right"/></svg></span>
+    </a>
+  </nav>
 
   <!-- INSTALL + TERMINAL -->
   <section class="section-tight">
@@ -214,7 +210,7 @@
   </section>
 
   <!-- FEATURES -->
-  <section class="section">
+  <section class="section" id="features">
     <div class="wrap">
       <div class="section-head reveal">
         <h2>Other features</h2>
@@ -307,6 +303,4 @@
 
 </main>
 
-<script src="{{ base_url }}/js/site.js"></script>
-</body>
-</html>
+{% include "scripts.html" %}

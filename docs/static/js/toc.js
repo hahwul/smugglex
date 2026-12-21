@@ -18,12 +18,22 @@ document.addEventListener('DOMContentLoaded', function () {
   });
   tocAside.hidden = false;
 
+  const toggle = tocAside.querySelector('.toc-toggle');
+  toggle.addEventListener('click', function () {
+    const expanded = toggle.getAttribute('aria-expanded') === 'true';
+    toggle.setAttribute('aria-expanded', String(!expanded));
+    if (!expanded) scheduleUpdate();
+  });
+  tocNav.addEventListener('click', function (event) {
+    if (event.target.closest('a')) toggle.setAttribute('aria-expanded', 'false');
+  });
+
   let activeLink;
   let framePending = false;
 
   function updateActive() {
     framePending = false;
-    if (!tocAside.getClientRects().length) return;
+    if (!tocNav.getClientRects().length) return;
 
     const root = document.scrollingElement;
     const offset = parseFloat(getComputedStyle(root).scrollPaddingTop) || 0;
