@@ -12,10 +12,10 @@ A default scan of a clean target now sends about 120 requests instead of about 4
 - `--thorough` sends the full payload corpus, adds the `h2` check and keeps testing a direction that is already confirmed. Without it, a scan sends a core set of techniques (#207).
 - Scans stop when the target starts to block or rate limit them. The report marks the interrupted check with `blocked_or_rate_limited` and lists the remaining ones as skipped (#207, #208).
 - `h2c` follows an accepted upgrade into the HTTP/2 connection behind it, and reports a finding only if a request inside the tunnel is answered (#207).
-- `cl-0` tests for the HAProxy header name overflow CVE-2021-40346 with the new case `long-header-name`, which costs two more requests.
-- `cl-0` finds back-ends that reject a blank line in front of a request, such as gunicorn.
-- With `--thorough`, `cl-te` also looks for obfuscated `Transfer-Encoding` headers that only show in the answer to the next request. That finds chains whose back-end answers before it reads the body, for up to 80 more requests.
-- The diagnostic `second_request_unconfirmed` marks a `cl-te` check that saw a later request change once but could not repeat it. This happens behind front-ends with one connection pool per thread.
+- `cl-0` tests for the HAProxy header name overflow CVE-2021-40346 with the new case `long-header-name`, which costs two more requests (#211).
+- `cl-0` finds back-ends that reject a blank line in front of a request, such as gunicorn (#211).
+- With `--thorough`, `cl-te` also looks for obfuscated `Transfer-Encoding` headers that only show in the answer to the next request. That finds chains whose back-end answers before it reads the body, for up to 80 more requests (#211).
+- The diagnostic `second_request_unconfirmed` marks a `cl-te` check that saw a later request change once but could not repeat it. This happens behind front-ends with one connection pool per thread (#211).
 
 ### Changed
 - **Breaking:** `cl-te` and `te-cl` findings now name the actual desync direction. The two checks used to send each other's timing probe, so results can move from one label to the other (#207).
@@ -27,7 +27,7 @@ A default scan of a clean target now sends about 120 requests instead of about 4
 - `0-cl` finds back-ends that answer before they read the request body. Its old probes missed such chains and could mix up other users' responses. The result depends on the path, so try a static file or a redirect (#209).
 - Once `cl-te` or `te-cl` is confirmed, probes that would leave bytes on a shared back-end connection are held back and listed as `skipped:` or `skipped_payloads:` diagnostics (#207).
 - `localhost-access` and `path-fuzz` need a finding other than `parser-discrepancy`, `cl-0` or `0-cl`, because their payloads do not work on those (#208, #209).
-- `cl-te`, `te-cl` and `te-te` findings whose probe got no answer before `--timeout` have medium instead of low confidence if all three control requests were answered. Behind a real proxy that is the usual case.
+- `cl-te`, `te-cl` and `te-te` findings whose probe got no answer before `--timeout` have medium instead of low confidence if all three control requests were answered. Behind a real proxy that is the usual case (#211).
 - `--json` also applies to `--help`, startup errors and input errors (#144).
 - Redesigned the docs site and landing page, with fixes for search, mobile navigation and contrast (#194, #195, #196, #197, #198, #199, #206).
 - Removed `openssl` from the runtime Docker image, and updated dependencies and CI actions (#159).
@@ -38,7 +38,7 @@ A default scan of a clean target now sends about 120 requests instead of about 4
 ### Fixed
 - Fewer false positives: targets that only react to the `Transfer-Encoding` header, answer ordinary requests with 5xx, or are slow or flaky to connect to are no longer reported (#146, #172, #180, #205, #207).
 - Retries confirm a finding only if they show the same signal as the first detection, and the control request keeps all headers and changes only the framing (#162, #172, #207).
-- `cl-te` finds chains that only corrupt the next request even if the application answers every method alike.
+- `cl-te` finds chains that only corrupt the next request even if the application answers every method alike (#211).
 - Fewer missed findings: a failed baseline request, a network error between probes or a fast `504` no longer hides a vulnerability (#172, #180, #204).
 - Headers and cookies given by the user are sent with baseline and follow-up requests too, so routes behind a login are compared with themselves (#207).
 - The `reveal` exploit reports a `Host` or `Connection` header that the front-end rewrote (#162).
