@@ -2544,9 +2544,13 @@ async fn only_the_second_request_plant_reads_large_pages_to_the_end() {
                 let n = socket.read(&mut buf).await.unwrap_or(0);
                 // Read-to-close framing: a capped body is only a lower bound.
                 let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-                let sent = socket.write_all(head).await.is_ok()
-                    && socket.write_all(&page).await.is_ok()
-                    && socket.shutdown().await.is_ok();
+                let mut sent = socket.write_all(head).await.is_ok();
+                // In pieces: Windows takes a single write of any size into its
+                // send buffer, whether or not the client reads it.
+                for piece in page.chunks(64 * 1024) {
+                    sent = sent && socket.write_all(piece).await.is_ok();
+                }
+                sent = sent && socket.shutdown().await.is_ok();
                 log.lock().unwrap().push((buf[..n].to_vec(), sent));
             });
         }
