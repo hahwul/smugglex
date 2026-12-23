@@ -86,7 +86,7 @@ smugglex is designed to be friendly to automated usage:
 ```bash
 # Clean JSON output (only JSON on stdout) + proper exit code
 smugglex --json https://target.com
-echo $?   # 0 = clean, 1 = vulnerable found
+echo $?   # 0 = clean, 1 = vulnerable found, 2 = error or blocked scan
 
 # Batch + structured output (single valid JSON document)
 cat urls.txt | smugglex -f json -o report.json
@@ -96,9 +96,9 @@ smugglex -q --json https://target.com | jq '.summary.vulnerable_targets'
 ```
 
 Exit codes:
-- `0` — No vulnerabilities found
+- `0` — Scan completed, no vulnerabilities found
 - `1` — At least one vulnerability found
-- `2` — Usage / input error
+- `2` — No vulnerabilities found, but there was an error, or a target blocked the scan
 
 On Unix, reports written with `-o` are created with mode `0600` before applying the process umask, including when replacing an existing report.
 

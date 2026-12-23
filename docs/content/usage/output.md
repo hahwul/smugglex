@@ -43,9 +43,9 @@ In JSON mode, stdout contains only the JSON report. Every report has a `results`
 
 | Exit code | Meaning |
 |-----------|---------|
-| `0` | No vulnerabilities found |
+| `0` | Scan completed, no vulnerabilities found |
 | `1` | At least one vulnerability found |
-| `2` | Usage, input, scan, or report write error when no vulnerability was found |
+| `2` | No vulnerability found, but there was a usage, input, scan, or report write error, or a target [blocked the scan](#diagnostics) |
 
 ```json
 {
@@ -88,7 +88,7 @@ The pages of the [checks](/checks/) list the diagnostics that only one check use
 
 A skipped check has the `normal_status` value `SKIPPED`.
 
-smugglex suspects a block after five refused probes in a row: the same `403`, `429` or `503`, or a failed connection. It then repeats an ordinary request, twice if needed. Only when that is not answered as before either does the scan of this target stop. Findings made before the block stay in the report, and a blocked scan alone does not change the exit code.
+smugglex suspects a block after five refused probes in a row: the same `403`, `429` or `503`, or a failed connection. It then repeats an ordinary request, twice if needed. Only when that is not answered as before either does the scan of this target stop. Findings made before the block stay in the report. Without any finding, the exit code is `2`, because the target was not fully tested. This also holds if only one of several targets blocked its scan.
 
 Use `-o` to save a copy of the report to a file.
 

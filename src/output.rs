@@ -4,8 +4,9 @@ use std::fs;
 use std::io::Write;
 
 use crate::error::Result;
-use crate::model::{BatchScanResults, BatchSummary, CheckResult, FingerprintInfo, ScanResults};
-use crate::scanner::BLOCKED;
+use crate::model::{
+    BatchScanResults, BatchSummary, CheckResult, FingerprintInfo, ScanResults, stopped_by_block,
+};
 use crate::utils::{LogLevel, log};
 
 /// Monotonic counter so concurrent writers in one process use distinct paths.
@@ -144,10 +145,7 @@ pub fn log_plain_results(results: &[CheckResult], vulnerable_count: usize) {
             }
             println!();
         }
-    } else if results
-        .iter()
-        .any(|r| r.diagnostics.iter().any(|d| d == BLOCKED))
-    {
+    } else if stopped_by_block(results) {
         log(
             LogLevel::Warning,
             "smuggling found 0 vulnerabilities, but the scan is incomplete",

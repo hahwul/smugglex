@@ -42,9 +42,9 @@ cat urls.txt | smugglex -x http://127.0.0.1:8080
 ## CI/CD Integration
 
 Use JSON + exit codes for reliable automation. The tool exits with:
-- `0` — no vulnerabilities
+- `0` — scan completed, no vulnerabilities
 - `1` — vulnerabilities found
-- `2` — input/usage error
+- `2` — no vulnerabilities found, but the result is not reliable: an input, usage, scan or report write error, or a target that blocked the scan
 
 ```bash
 # Recommended for agents/CI
@@ -53,6 +53,9 @@ echo $?   # inspect exit code
 
 # Or pipe directly
 cat urls.txt | smugglex --json | jq '.summary.vulnerable_targets'
+
+# List the targets that blocked the scan
+jq -r '.results[] | select(any(.checks[].diagnostics[]?; . == "blocked_or_rate_limited")) | .target' report.json
 ```
 
 ## Fast Scan for Large Target Lists

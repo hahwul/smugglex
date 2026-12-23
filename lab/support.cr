@@ -383,10 +383,13 @@ module Lab
     missing = required - checks.map { |check| check_type(check) }
     return "checks missing from the report: #{missing.join(", ")}" unless missing.empty?
 
-    # The exit code is part of the contract: 1 with a finding, 0 without.
+    # The exit code is part of the contract: 1 with a finding, 2 for a scan that
+    # the target blocked, 0 otherwise.
     found = checks.any? { |check| check["vulnerable"]?.try(&.as_bool?) == true }
-    unless status.normal_exit? && status.exit_code == (found ? 1 : 0)
-      return "exit status #{status} contradicts a report with#{found ? "" : "out"} findings"
+    blocked = checks.any? { |check| strings(check, "diagnostics").includes?("blocked_or_rate_limited") }
+    expected = found ? 1 : blocked ? 2 : 0
+    unless status.normal_exit? && status.exit_code == expected
+      return "exit status #{status} contradicts a report that calls for #{expected}"
     end
     nil
   end
