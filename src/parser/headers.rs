@@ -37,6 +37,9 @@ use crate::utils::parse_status_code;
 /// Diagnostic of a target that does not even answer an ordinary request.
 pub(super) const NO_RESPONSE: &str = "parser_baseline_no_response";
 
+/// Diagnostic of a target that lets the requests of this check time out.
+const TIMEOUTS: &str = "early_termination:timeouts";
+
 /// Times all four shapes are repeated before a discrepancy is reported.
 const CONFIRMATION_ROUNDS: usize = 3;
 /// Candidates that may fail the confirmation before the target counts as too
@@ -452,7 +455,10 @@ pub(super) async fn run(
             diagnostics: Vec::new(),
         },
     };
-    let stop = check.run(&cases, session).await.err();
+    let mut stop = check.run(&cases, session).await.err();
+    if matches!(&stop, Some(Stop(Some(reason))) if reason == TIMEOUTS) {
+        stop = Some(check.explain_timeouts(session).await);
+    }
     let mut result = check.result;
     let stopped = stop.is_some();
     if let Some(Stop(Some(reason))) = stop {
@@ -716,6 +722,20 @@ impl HeaderCheck<'_> {
         Err(Stop::because(TARGET_STATE_CHANGED))
     }
 
+    /// Too many requests timed out. Find out whether ordinary ones do as well by
+    /// now, since a silent block looks the same as a mask the target stalls on.
+    async fn explain_timeouts(&mut self, session: &mut ScanSession) -> Stop {
+        self.timeouts = 0;
+        match self.ordinary_request().await {
+            Ok(answer) if answer != self.ordinary && answer.is_refusal() => {
+                session.record_block(answer.status_line());
+                Stop::because(BLOCKED)
+            }
+            Ok(_) => Stop::because(TIMEOUTS),
+            Err(stop) => stop,
+        }
+    }
+
     async fn ask(&mut self, case: Case, shape: Shape) -> Result<Answer, Stop> {
         let request = self.builder.shape(case, shape, self.sent);
         self.send(request).await
@@ -751,7 +771,7 @@ impl HeaderCheck<'_> {
                 self.timeouts += 1;
                 // The first request decides whether the target is reachable.
                 if self.timeouts >= MAX_TIMEOUTS && self.ordinary.reply().is_some() {
-                    return Err(Stop::because("early_termination:timeouts"));
+                    return Err(Stop::because(TIMEOUTS));
                 }
                 Ok(Answer::Timeout)
             }

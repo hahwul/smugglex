@@ -67,7 +67,7 @@ The direction is an inference, not a measurement. It assumes that the front-end 
 | `control_unusable:<name>=<status>` | The plain or misspelled request got an answer that nothing can be compared with |
 | `ordinary_request_refused:<status>` | The target refuses even an ordinary request. The check did not run |
 | `early_termination:unstable_answers` | Two results did not reproduce, so the check stopped |
-| `early_termination:timeouts` | Two requests ran into the timeout, so the check stopped |
+| `early_termination:timeouts` | Two requests ran into the timeout, so the check stopped. Ordinary requests are still answered |
 
 `blocked_or_rate_limited`, `target_state_changed` and `parser_baseline_no_response` are explained in [Output](/usage/output/#diagnostics).
 

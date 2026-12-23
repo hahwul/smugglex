@@ -735,8 +735,21 @@ async fn unusable_targets_end_the_check() {
         false => Act::Send(through(&[HOP], head)),
     })
     .await;
-    assert_noted(&scan(&target).await, "early_termination:timeouts");
-    assert_eq!(target.requests().len(), 4);
+    let (result, session) = scan_with(&target, OPTIONS).await;
+    assert_noted(&result, "early_termination:timeouts");
+    assert!(!session.is_blocked());
+    assert_eq!(target.requests().len(), 5);
+
+    // Leaves everything without an answer after a while.
+    let target = Target::start(|number, head| match number {
+        0..6 => Act::Send(through(&[HOP], head)),
+        _ => Act::Stall,
+    })
+    .await;
+    let (result, session) = scan_with(&target, OPTIONS).await;
+    assert_noted(&result, BLOCKED);
+    assert!(session.is_blocked());
+    assert_eq!(target.requests().len(), 6 + 3);
 }
 
 // --------------------------------- requests ---------------------------------

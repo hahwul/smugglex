@@ -1065,6 +1065,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         }
     }
 
+    let mut cl0_confirmed = false;
     if cl0_selected && !blocked && !(cli.exit_first && found_vulnerability) {
         let current_check = checks_to_run.len() + parser_discrepancy_selected as usize + 1;
         if !cli.verbose && !is_machine() {
@@ -1098,6 +1099,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                     .iter()
                     .any(|d| d == "cl0_baseline_no_response");
                 found_vulnerability |= result.vulnerable;
+                cl0_confirmed = result.vulnerable;
                 blocked = result.diagnostics.iter().any(|d| d == BLOCKED);
                 results.push(result);
             }
@@ -1119,7 +1121,17 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         }
     }
 
-    if zero_cl_selected && !blocked && !(cli.exit_first && found_vulnerability) {
+    // Its probes carry a complete request in their body. A back-end that ignores
+    // bodies would answer that one too, and leave the shared connection one answer
+    // out of step for everybody.
+    let withhold_zero_cl = zero_cl_selected && cl0_confirmed && !cli.exit_first;
+    if withhold_zero_cl {
+        results.push(CheckResult::skipped("0-cl", "cl_0_confirmed"));
+        pb.inc(1);
+    }
+
+    if zero_cl_selected && !withhold_zero_cl && !blocked && !(cli.exit_first && found_vulnerability)
+    {
         let current_check =
             checks_to_run.len() + parser_discrepancy_selected as usize + cl0_selected as usize + 1;
         if !cli.verbose && !is_machine() {
