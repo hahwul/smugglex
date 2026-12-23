@@ -417,10 +417,10 @@ impl<'a> Probe<'a> {
     }
 
     /// Whether the follow-up of a control with a blank line failed because of that
-    /// line. Its answer must be another one than after the attack: then it depends
-    /// on what the body says, so the server read the body as a request. If any
-    /// body at all gets the same error, for example because the back-end hangs up
-    /// over it, a control without a body would prove nothing.
+    /// line. Its answer must be a client error and another one than after the attack:
+    /// then it depends on what the body says, so the server read the body as a
+    /// request. If the back-end hangs up over any body at all, the front-end
+    /// answers with a gateway error, and a control without a body proves nothing.
     fn rejects_blank_line(
         &self,
         control: &Exchange,
@@ -429,7 +429,9 @@ impl<'a> Probe<'a> {
     ) -> bool {
         same_status(&control.setup, &attack.setup)
             && control.followup.as_ref().is_some_and(|answer| {
-                self.is_evidence(answer) && !responses_equivalent(answer, shifted)
+                matches!(answer.status_code, Some(400..=499))
+                    && self.is_evidence(answer)
+                    && !responses_equivalent(answer, shifted)
             })
     }
 

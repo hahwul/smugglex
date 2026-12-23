@@ -13,7 +13,7 @@ The check is opt-in because on a vulnerable target it leaves bytes in a back-end
 2. It sends a setup request whose body is the start of another request. On the same connection, a normal `GET` follows at once. If the follow-up is answered like the baseline, this case is done.
 3. If not, smugglex sends the same pair with a blank line between body and follow-up to find out which server read the body as a request.
 4. Two more ordinary requests must be answered like the baseline.
-5. A control must behave normally: the same setup request with a blank line as its body. Servers skip a blank line in front of a request, even when they ignore `Content-Length`. If one answers it with an error instead, and with another one than after the attack, the control has no body at all. The attack must then be reproduced twice, with a control for each.
+5. A control must behave normally: the same setup request with a blank line as its body. Servers skip a blank line in front of a request, even when they ignore `Content-Length`. If one answers it with a `4xx` error instead, and with another one than after the attack, the control has no body at all. The attack must then be reproduced twice, with a control for each.
 
 A clean target costs one request plus two per case. A finding takes about 17.
 

@@ -30,7 +30,7 @@ use tokio::net::TcpListener;
 
 #[path = "harness/chain.rs"]
 mod chain;
-use chain::{ChainConfig, Framing, MockChain, TeWaf};
+use chain::{ChainConfig, Framing, MockChain, RejectedBodies, TeWaf};
 
 // ========== Constants Tests ==========
 
@@ -1976,7 +1976,7 @@ async fn test_second_request_desync_detected_without_timing_signal() {
     assert!(result.vulnerable, "diagnostics: {:?}", result.diagnostics);
     assert!(has_signal(&result, "second_request_desync"));
     assert!(has_signal(&result, "direction:CL.TE"));
-    let plant = b"Content-Length: 11\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET / ";
+    let plant = b"Content-Length: 12\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET / H";
     let plants = chain
         .requests()
         .iter()
@@ -2002,7 +2002,7 @@ async fn test_second_request_probe_runs_for_cl_te_only() {
         let sent = chain
             .requests()
             .iter()
-            .filter(|request| request.ends_with(b"\r\n\r\n0\r\n\r\nGET / "))
+            .filter(|request| request.ends_with(b"\r\n\r\n0\r\n\r\nGET / H"))
             .count();
         assert_eq!(sent, plants, "plants sent once {check} has run");
     }
@@ -2617,14 +2617,14 @@ async fn only_the_second_request_plant_reads_large_pages_to_the_end() {
     let log = log.lock().unwrap();
     let plants = log
         .iter()
-        .filter(|(request, _)| request.ends_with(b"0\r\n\r\nGET / "))
+        .filter(|(request, _)| request.ends_with(b"0\r\n\r\nGET / H"))
         .count();
     assert_eq!(plants, 1, "a clean target gets a single plant");
     assert!(log.len() > plants);
     for (request, sent) in log.iter() {
         assert_eq!(
             *sent,
-            request.ends_with(b"0\r\n\r\nGET / "),
+            request.ends_with(b"0\r\n\r\nGET / H"),
             "{:?}",
             String::from_utf8_lossy(request)
         );
@@ -2771,6 +2771,27 @@ async fn test_first_plant_may_hit_an_unfinished_timing_probe() {
     assert!(has_signal(&result, "second_request_desync"));
 }
 
+/// A route that objects to the body answers a plant like a server that refuses the
+/// header does, but the bytes are left behind all the same. A back-end that reads
+/// chunks sees an empty body in the plant.
+#[tokio::test]
+async fn test_route_that_rejects_bodies_does_not_hide_the_desync() {
+    for rejects in [RejectedBodies::Empty, RejectedBodies::All] {
+        let chain = MockChain::start(ChainConfig {
+            back: Framing::TransferEncoding,
+            rejects: Some(rejects),
+            ..ChainConfig::default()
+        })
+        .await;
+        let mut session = ScanSession::new(&[], &[], false);
+        let [(check, payloads), ..] = te_checks(&[], &[]);
+        let result = run_in_session(&mut session, &chain, check, payloads).await;
+
+        assert!(result.vulnerable, "{:?}", result.diagnostics);
+        assert!(has_signal(&result, "second_request_desync"));
+    }
+}
+
 /// HAProxy 1.9 forwards `Transfer-Encoding:\x0bchunked` without understanding it.
 /// A thorough scan looks for that in the next request as well.
 #[tokio::test]
@@ -2793,7 +2814,7 @@ async fn test_thorough_scan_plants_obfuscated_headers() {
             assert!(has_signal(&result, "direction:CL.TE"));
             assert_eq!(result.confidence, Some(smugglex::model::Confidence::Medium));
             let payload = result.payload.unwrap();
-            assert!(payload.contains("\x0bchunked\r\n\r\n0\r\n\r\nGET / "));
+            assert!(payload.contains("\x0bchunked\r\n\r\n0\r\n\r\nGET / H"));
         } else {
             assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         }
@@ -2804,7 +2825,8 @@ async fn test_thorough_scan_plants_obfuscated_headers() {
 /// request instead of four.
 #[tokio::test]
 async fn test_refused_plants_are_not_followed_up() {
-    for (strict, per_spelling, ordinary_body) in [(false, 4, 0), (true, 1, 1)] {
+    // The first refusal costs two ordinary requests and a second plant.
+    for (strict, per_spelling, extra) in [(false, 4, 0), (true, 1, 3)] {
         let chain = MockChain::start(ChainConfig {
             strict,
             ..ChainConfig::default()
@@ -2819,7 +2841,7 @@ async fn test_refused_plants_are_not_followed_up() {
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         // 6 baseline requests, the timing probes, and the plants. The plain one
         // is accepted by both targets.
-        let plants = 4 + (spellings - 1) * per_spelling + ordinary_body;
+        let plants = 4 + (spellings - 1) * per_spelling + extra;
         assert_eq!(chain.requests().len(), 6 + spellings + plants);
     }
 }
