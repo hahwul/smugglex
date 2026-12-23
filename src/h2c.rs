@@ -34,8 +34,7 @@ use crate::http2::{
     put_frame, status_field,
 };
 use crate::model::{CheckResult, Confidence};
-use crate::payloads::{format_cookies, format_custom_headers};
-use crate::scanner::CheckParams;
+use crate::scanner::{CheckParams, ordinary_headers};
 use crate::utils::{export_payload, parse_status_code};
 
 /// The settings the upgrade requests carry in `HTTP2-Settings`.
@@ -57,7 +56,8 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_TUNNEL_BYTES: usize = 1 << 20;
 
 /// Stop after this many upgrade requests that got a 101 without a tunnel behind
-/// it, or no answer at all. Each can cost a full timeout.
+/// it, or ran into the timeout. A connection that is dropped at once does not
+/// count: that is how a filter refuses, and the later variants may pass it.
 const MAX_FRUITLESS_PROBES: usize = 2;
 
 /// Headers that only make sense on one HTTP/1.1 connection. An HTTP/2 request
@@ -516,9 +516,8 @@ impl<D: Dialer> Prober<D> {
         } = request;
         let path = params.path;
         let ordinary_request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\n{}{}Connection: close\r\n\r\n",
-            format_custom_headers(custom_headers),
-            format_cookies(cookies),
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\n{}Connection: close\r\n\r\n",
+            ordinary_headers(custom_headers, cookies),
         );
 
         let mut headers = parse_extra_headers(custom_headers, cookies);
@@ -735,6 +734,7 @@ async fn run_with_dialer(
     };
 
     let mut unanswered = 0;
+    let mut timed_out = 0;
     let mut without_tunnel = 0;
     let mut found = None;
     for (index, upgrade) in params.attack_requests.iter().enumerate() {
@@ -752,6 +752,7 @@ async fn run_with_dialer(
             }
             Err(error) => {
                 unanswered += 1;
+                timed_out += usize::from(matches!(error, SmugglexError::Timeout(_)));
                 if params.verbose {
                     println!(
                         "\n{} Error during {} upgrade request (payload {index}): {error}",
@@ -761,7 +762,7 @@ async fn run_with_dialer(
                 }
             }
         }
-        if unanswered.max(without_tunnel) >= MAX_FRUITLESS_PROBES {
+        if timed_out.max(without_tunnel) >= MAX_FRUITLESS_PROBES {
             break;
         }
     }
@@ -853,6 +854,8 @@ mod tests {
         Bytes(Vec<u8>),
         /// 101, then nothing at all.
         Stall,
+        /// Nothing at all, not even a 101.
+        Silence,
     }
 
     /// Answers connection number `n` with `script(n, is_upgrade)`.
@@ -916,6 +919,10 @@ mod tests {
             requests.len() - 1
         };
         let reply = script(number, upgrade);
+        if let Reply::Silence = reply {
+            let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+            return;
+        }
         let head = if let Reply::Http1(head) = reply {
             head
         } else {
@@ -923,7 +930,7 @@ mod tests {
         };
         let _ = socket.write_all(head.as_bytes()).await;
         match reply {
-            Reply::Http1(_) => {}
+            Reply::Http1(_) | Reply::Silence => {}
             Reply::Bytes(bytes) => {
                 let _ = socket.write_all(&bytes).await;
                 // Leave the data readable until the client is done with it.
@@ -1081,6 +1088,27 @@ mod tests {
             assert_eq!(requests.len(), 1 + MAX_FRUITLESS_PROBES);
             assert!(start.elapsed() < Duration::from_secs(4));
         }
+    }
+
+    #[tokio::test]
+    async fn a_filter_that_drops_connections_does_not_hide_the_later_variants() {
+        // Requests 1 and 2 carry the usual HTTP2-Settings header, 3 does not.
+        let filter = |number, upgrade| match (upgrade, number) {
+            (true, 1 | 2) => Reply::Http1(""),
+            (true, _) => Reply::Tunnel("app"),
+            (false, _) => Reply::Http1(EDGE),
+        };
+        let (result, _) = check(true, filter).await;
+        assert!(result.vulnerable, "{result:?}");
+        assert_eq!(result.payload_index, Some(2));
+        assert_eq!(result.diagnostics, ["h2c_probes_unanswered:2"]);
+    }
+
+    #[tokio::test]
+    async fn upgrades_that_time_out_end_the_check_early() {
+        let (result, requests) = check(true, upgrades(Reply::Silence)).await;
+        assert_clean(&result, &["h2c_probes_unanswered:2"]);
+        assert_eq!(requests.len(), 1 + MAX_FRUITLESS_PROBES);
     }
 
     #[tokio::test]
@@ -1387,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_request_drops_connection_headers_only() {
+    fn own_requests_drop_connection_headers_only() {
         let pb = ProgressBar::hidden();
         let params = CheckParams {
             pb: &pb,
@@ -1408,6 +1436,8 @@ mod tests {
         let custom_headers = [
             "Connection: keep-alive".to_string(),
             "TE: trailers".to_string(),
+            "Content-Length: 5".to_string(),
+            "Transfer-Encoding: chunked".to_string(),
             "Authorization: Bearer token".to_string(),
         ];
         let request = H2cRequest {
@@ -1423,6 +1453,12 @@ mod tests {
             proxy: None,
         };
         let prober = Prober::new(&params, &request, dialer).unwrap();
+        // A declared body that is not sent would leave the target waiting.
+        assert_eq!(
+            prober.ordinary_request,
+            "GET /page?x=1 HTTP/1.1\r\nHost: vhost.test\r\nTE: trailers\r\n\
+             Authorization: Bearer token\r\nCookie: sid=1\r\nConnection: close\r\n\r\n"
+        );
         let frames = prober.tunnel_frames.strip_prefix(PREFACE).unwrap();
         let FrameParse::Frame(settings) = parse_frame(frames) else {
             panic!("no SETTINGS frame");

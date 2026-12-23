@@ -29,6 +29,10 @@ pub struct ChainConfig {
     pub ban_after: Option<usize>,
     /// Leave banned requests without an answer instead.
     pub silent_ban: bool,
+    /// Close the connection of banned requests without an answer instead.
+    pub closing_ban: bool,
+    /// Close the connection of this request (counted from 1) without an answer.
+    pub dropped_request: Option<usize>,
     /// Extra time the back-end spends on every request that has a body.
     pub body_delay: Option<Duration>,
     /// Extra time every request takes once this many have been received.
@@ -56,6 +60,8 @@ impl Default for ChainConfig {
             body_timeout: None,
             ban_after: None,
             silent_ban: false,
+            closing_ban: false,
+            dropped_request: None,
             body_delay: None,
             slow_after: None,
             te_waf: None,
@@ -99,6 +105,9 @@ impl MockChain {
                     if banned && config.silent_ban {
                         // Hold the connection until the client gives up.
                         let _ = socket.read(&mut buf).await;
+                        return;
+                    }
+                    if (banned && config.closing_ban) || config.dropped_request == Some(seen) {
                         return;
                     }
                     let status = if banned {

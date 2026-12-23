@@ -2799,6 +2799,24 @@ async fn test_silent_ban_is_not_a_header_reactive_stall() {
     assert_eq!(chain.requests().len(), 10);
 }
 
+/// A target that drops one baseline request has not thereby announced that it
+/// drops requests: once it drops all of them, it is blocking the scan.
+#[tokio::test]
+async fn test_closing_ban_is_noticed_despite_a_failed_baseline_sample() {
+    let chain = MockChain::start(ChainConfig {
+        ban_after: Some(0),
+        closing_ban: true,
+        dropped_request: Some(1),
+        ..ChainConfig::default()
+    })
+    .await;
+    let mut session = ScanSession::new(&[], &[], false);
+    let [(check_name, attack_requests), ..] = te_checks(&[], &[]);
+    let result = run_in_session(&mut session, &chain, check_name, attack_requests).await;
+    assert_eq!(result.diagnostics, [BLOCKED]);
+    assert!(session.is_blocked());
+}
+
 /// Every probe is slow together with its control on a header-reactive target, so
 /// each repetition costs two stalls. Later checks must profit from the first.
 #[tokio::test]

@@ -7,7 +7,7 @@ A front-end that forwards `Upgrade: h2c` to a back-end with HTTP/2 cleartext (h2
 
 ## How It Works
 
-1. smugglex sends an ordinary `GET` for the scanned path, then up to six variants of the upgrade request.
+1. smugglex sends an ordinary `GET` for the scanned path, then up to six variants of the upgrade request. It stops early after two that run into the timeout or get a `101` without a tunnel.
 2. A `101 Switching Protocols` answer is not enough. smugglex speaks HTTP/2 on the same connection and sends one more `GET` for the same path. Only an HTTP/2 response to that request proves a working tunnel.
 3. The result has to reproduce on a fresh connection.
 
