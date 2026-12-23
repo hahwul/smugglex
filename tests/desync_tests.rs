@@ -561,3 +561,25 @@ async fn filter_that_reacts_to_the_body_is_clean() {
     let differs = "cl0_control_differs:configured-method".to_string();
     assert!(result.diagnostics.contains(&differs), "{result:?}");
 }
+
+/// The probes of 0-cl have a complete request in their body, which would leave a
+/// surplus answer behind on a target like this.
+#[tokio::test(flavor = "multi_thread")]
+async fn finding_withholds_the_zero_cl_probes() {
+    let target = Target::start(CHAIN).await;
+    let url = format!("http://127.0.0.1:{}/page", target.port);
+    let scan = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_smugglex"))
+            .args(["--json", "-t", "2", "--thorough", "-c", "cl-0,0-cl", &url])
+            .output()
+            .unwrap()
+    });
+    let output = scan.await.unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = report["results"][0]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert_eq!(checks[0]["vulnerable"], true);
+    assert_eq!(checks[1]["check_type"], "0-cl");
+    assert_eq!(checks[1]["diagnostics"][0], "skipped:cl_0_confirmed");
+    target.assert_others_unharmed().await;
+}
