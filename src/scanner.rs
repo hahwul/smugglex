@@ -80,7 +80,7 @@ pub const HEADER_REACTIVE_LIMIT: usize = 2;
 
 /// Diagnostic of a second-request probe that found every request answered
 /// differently, plant or not.
-const TARGET_STATE_CHANGED: &str = "target_state_changed";
+pub(crate) const TARGET_STATE_CHANGED: &str = "target_state_changed";
 /// Diagnostic of a check that gave up on Transfer-Encoding probes.
 pub(crate) const HEADER_REACTIVE_STALL: &str = "early_termination:header_reactive_stall";
 /// Reason given for payloads left out because of an earlier such check.

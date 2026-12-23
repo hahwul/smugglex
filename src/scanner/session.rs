@@ -156,6 +156,16 @@ impl ScanSession {
         self.monitor.blocked.is_some()
     }
 
+    /// Remember that the target answers an ordinary request with `answer` now.
+    pub(crate) fn record_block(&mut self, answer: String) {
+        self.monitor.blocked = Some(answer);
+    }
+
+    /// Whether the scan is to repeat what other checks have covered.
+    pub(crate) fn is_thorough(&self) -> bool {
+        self.thorough
+    }
+
     /// What a blocking target answers to the baseline request, for the user.
     pub fn block_reason(&self) -> Option<&str> {
         self.monitor.blocked.as_deref()

@@ -1,11 +1,17 @@
 //! Differential HTTP/1.x parser-discrepancy checks.
 //!
 //! The regular CL.TE/TE.CL checks are timing-oriented payload families. This
-//! module adds a smaller, explicitly selected audit that compares a malformed
-//! request with a framing-stripped control request and records structural
-//! response differences (status/body/timeout). A timeout-backed, repeatable
-//! difference is the only condition promoted to vulnerable=true; weaker
-//! response differences remain in diagnostics for manual review.
+//! module adds a smaller, explicitly selected audit in two phases:
+//!
+//! 1. [`headers`] masks a header line and looks for an answer that no single
+//!    parser would give. It needs no timeouts and no request body.
+//! 2. On a thorough scan, a sample of the framing payloads is compared with
+//!    framing-stripped control requests. Structural differences
+//!    (status/body/timeout) are recorded, but only a repeatable, timeout-backed
+//!    one is reported as a vulnerability. The dedicated checks send the same
+//!    payloads, so an ordinary scan leaves this phase out.
+
+mod headers;
 
 use std::time::Duration;
 
@@ -344,21 +350,42 @@ pub async fn run_parser_discrepancy_check_in_session(
     if session.is_blocked() {
         return Ok(CheckResult::skipped("parser-discrepancy", BLOCKED));
     }
+    let outcome = headers::run(&params, authority, session).await;
+    let budget = params
+        .max_payloads
+        .map(|limit| limit.saturating_sub(outcome.cases));
+    if outcome.stopped || !session.is_thorough() || budget == Some(0) {
+        return Ok(outcome.result);
+    }
+    if params.delay > 0 {
+        tokio::time::sleep(Duration::from_millis(params.delay)).await;
+    }
+    let mut result = run_framing_audit(&params, authority, budget, session).await?;
+    // The header phase has measured the ordinary answer already.
+    if !result.vulnerable {
+        result.normal_status = outcome.result.normal_status;
+        result.normal_duration_ms = outcome.result.normal_duration_ms;
+    }
+    result.diagnostics.splice(0..0, outcome.result.diagnostics);
+    Ok(result)
+}
+
+/// Compare framing payloads with controls whose framing is unambiguous.
+async fn run_framing_audit(
+    params: &ParserDiscrepancyParams<'_>,
+    authority: &str,
+    max_payloads: Option<usize>,
+    session: &mut ScanSession,
+) -> Result<CheckResult> {
     let cases = build_cases(
         params.path,
         authority,
         params.method,
         params.custom_headers,
         params.cookies,
-        params.max_payloads,
+        max_payloads,
         session,
     );
-    if cases.is_empty() {
-        return Err(SmugglexError::InvalidInput(
-            "parser-discrepancy produced no payload cases".to_string(),
-        ));
-    }
-
     let mut observed_differences = Vec::new();
     let mut saw_response = false;
     let mut normal_status = "no parser control response".to_string();
@@ -432,7 +459,7 @@ pub async fn run_parser_discrepancy_check_in_session(
         }
 
         let candidate = is_timeout_backed_candidate(&probe, &control);
-        if candidate && stalls_on_headers(case, &params).await {
+        if candidate && stalls_on_headers(case, params).await {
             session.record_header_reactive(&case.probe);
             header_reactive_stalls += 1;
             if header_reactive_stalls >= header_reactive_limit {
@@ -442,7 +469,7 @@ pub async fn run_parser_discrepancy_check_in_session(
             continue;
         }
 
-        if candidate && confirm_timeout_difference(case, &params).await {
+        if candidate && confirm_timeout_difference(case, params).await {
             let mut detection_signals = vec![
                 "parser_discrepancy_timeout".to_string(),
                 format!("case:{}", case.name),
@@ -469,10 +496,6 @@ pub async fn run_parser_discrepancy_check_in_session(
         }
     }
 
-    if known_reactive == cases.len() {
-        return Ok(CheckResult::skipped("parser-discrepancy", HEADER_REACTIVE));
-    }
-
     let mut diagnostics = Vec::new();
     if te_abandoned {
         diagnostics.push(HEADER_REACTIVE_STALL.to_string());
@@ -482,8 +505,8 @@ pub async fn run_parser_discrepancy_check_in_session(
             "skipped_payloads:{HEADER_REACTIVE}={known_reactive}"
         ));
     }
-    if !saw_response {
-        diagnostics.push("parser_baseline_no_response".to_string());
+    if !saw_response && known_reactive < cases.len() {
+        diagnostics.push("framing_controls_unanswered".to_string());
     }
     diagnostics.extend(
         observed_differences

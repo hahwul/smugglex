@@ -15,7 +15,7 @@ smugglex includes 10 checks for HTTP request smuggling. They look for difference
 | [CL-Edge](/checks/cl-edge/) | Content-Length edge cases |
 | [CL.0](/checks/cl-0/) | Opt-in same-connection CL.0 response-queue probe |
 | [0.CL](/checks/0-cl/) | Opt-in Expect/body-pause 0.CL response-queue probe |
-| `parser-discrepancy` | Opt-in CL/TE control-vs-probe response differential audit |
+| [Parser Discrepancy](/checks/parser-discrepancy/) | Opt-in search for headers that one of two servers reads and the other misses |
 | `h2-downgrade` | Real HTTP/2 (ALPN `h2`) H2.CL / H2.TE downgrade — HTTPS targets only |
 
 ## Run Specific Checks
@@ -43,6 +43,8 @@ If the front-end's own back-end timeout is close to `--timeout`, answers can alt
 For timing-based checks, smugglex compares response times with a baseline. A response counts as delayed when it exceeds both 1 second and the baseline threshold. The threshold is the larger of 3× the median baseline time and the slowest baseline time plus 500 ms. A delay can be a sign of desynchronization.
 
 The `h2c` check does not use timing. It reports a target only after a request was answered over HTTP/2 behind an accepted upgrade. See [H2C](/checks/h2c/).
+
+The opt-in `parser-discrepancy` check compares answers to masked headers and does not use timing either. See [Parser Discrepancy](/checks/parser-discrepancy/).
 
 The opt-in `cl-0` check uses a different signal: it sends a setup request and a normal follow-up over the same connection, verifies the control sequence against a fresh baseline, and requires the response-queue shift to reproduce.
 

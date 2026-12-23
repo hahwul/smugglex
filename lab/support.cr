@@ -102,11 +102,11 @@ module Lab
     head.partition(' ').first
   end
 
-  def self.http_response(body : String, status : String = "200 OK", connection : String = "close") : Bytes
+  def self.http_response(body : String, status : String = "200 OK", connection : String = "close", server : String = "test") : Bytes
     ("HTTP/1.1 #{status}\r\n" \
      "Content-Length: #{body.bytesize}\r\n" \
      "Content-Type: text/html\r\n" \
-     "Server: test\r\n" \
+     "Server: #{server}\r\n" \
      "Connection: #{connection}\r\n\r\n" + body).to_slice
   end
 
@@ -366,7 +366,7 @@ module Lab
   private def self.distrust(checks : Array(JSON::Any), required : Array(String), status : Process::Status) : String?
     checks.each do |check|
       strings(check, "diagnostics").each do |note|
-        if note.starts_with?("check_failed") || note == "h2_baseline_no_response"
+        if note.starts_with?("check_failed") || note.ends_with?("_baseline_no_response")
           return "#{check_type(check)} did not run: #{note}"
         end
       end
