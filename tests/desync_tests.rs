@@ -58,6 +58,8 @@ struct Config {
     /// The server with the application answers a request as soon as it has the
     /// head, and reads the body afterwards.
     answers_early: bool,
+    /// How long the back-end takes to answer a request that has a body.
+    body_delay: Duration,
     /// How long the front waits for the back-end before it answers with 504.
     gateway_limit: Duration,
     site: Site,
@@ -77,6 +79,7 @@ const SINGLE: Config = Config {
     front: Bodies::Plain,
     back: None,
     answers_early: false,
+    body_delay: Duration::ZERO,
     gateway_limit: Duration::from_secs(20),
     site: Site::Ordinary,
     rejects_blank_lines: false,
@@ -374,6 +377,9 @@ async fn serve_back(mut front: Connection, bodies: Bodies, config: Config) -> Op
         let length = body_length(&head, bodies);
         if !config.answers_early {
             front.take(length).await?;
+        }
+        if length > 0 {
+            tokio::time::sleep(config.body_delay).await;
         }
         let answer = application(&head, config.site);
         front.stream.write_all(answer.as_bytes()).await.ok()?;
@@ -686,6 +692,23 @@ async fn zero_cl_chain_behind_a_front_that_hangs_up_is_found_and_cleaned_up() {
     target.assert_others_unharmed().await;
 }
 
+/// The first answer comes when the scanner has stopped waiting for it.
+#[tokio::test]
+async fn zero_cl_chain_with_a_slow_route_is_found_and_cleaned_up() {
+    for closes in [false, true] {
+        let target = Target::start(Config {
+            body_delay: Duration::from_millis(900),
+            closes,
+            ..ZERO_CL_CHAIN
+        })
+        .await;
+        let result = target.check_zero_cl().await;
+        assert_finding(&result, Confidence::High, &["early_response_before_body"]);
+        assert_eq!(result.payload_index, Some(2));
+        target.assert_others_unharmed().await;
+    }
+}
+
 /// Both servers wait for each other. That alone is no proof.
 #[tokio::test]
 async fn zero_cl_deadlock_is_only_a_diagnostic() {
@@ -709,14 +732,13 @@ async fn zero_cl_deadlock_is_only_a_diagnostic() {
 
 #[tokio::test]
 async fn zero_cl_costs_a_clean_server_few_requests() {
-    // Without an early answer there is no follow-up. This server does not know
-    // the two odd spellings and sees no body to wait for.
+    // This server does not know the two odd spellings and sees no body to wait for.
     let target = Target::start(SINGLE).await;
     let result = target.check_zero_cl().await;
     let waited = ["get", "expect", "obfuscated-expect"];
     let waited = waited.map(|case| format!("zero_cl_no_early_response:{case}"));
     assert_clean(&result, &waited.each_ref().map(String::as_str));
-    assert_eq!(target.requests().len(), 1 + 5 + 2);
+    assert_eq!(target.requests().len(), 1 + 5 * 2);
 
     // Every case is answered early, whether the server knows the length or not.
     for front in [Bodies::Plain, Bodies::SpaceBeforeColon, Bodies::Ignored] {

@@ -11,12 +11,12 @@ Usually the two servers just wait for each other, and nothing can be smuggled. T
 
 1. smugglex sends an ordinary `GET` for the scanned path. Its answer is the baseline.
 2. It sends the head of a setup request that announces 4 bytes of body, and holds the body back.
-3. If no answer arrives within 500 ms (or 3× the baseline time), the server is waiting for the body. smugglex sends it, and this case is done.
-4. If the answer arrives early, smugglex sends the body, two blank lines, and a normal `GET` on the same connection. A server that knows about the body reads the blank lines as the body. One that does not skips them. Both answer the `GET` like the baseline. In a 0.CL chain, the front-end skips the blank lines, and the back-end cuts the first 4 bytes, `GET `, off the next request. What is left is not a valid request.
-5. If the answer differs, a control must behave normally: the same requests, but with a length of `0`. The attack must then be reproduced twice, with a control for each.
+3. It waits up to 500 ms (or 3× the baseline time) for an answer. Most servers wait for the body and do not answer yet.
+4. In both cases, smugglex then sends the body, two blank lines, and a normal `GET` on the same connection. A server that knows about the body reads the blank lines as the body. One that does not skips them. Both answer the `GET` like the baseline. In a 0.CL chain, the front-end skips the blank lines, and the back-end cuts the first 4 bytes, `GET `, off the next request. What is left is not a valid request.
+5. If the answer differs, a control must behave normally: the same requests, but with a length of `0`. The attack must then be reproduced twice, with a control for each. This time, the setup request has to be answered while the body is held back.
 6. Two more ordinary requests must be answered like the baseline.
 
-A clean target costs one request plus one or two per case. A finding takes about 15.
+A clean target costs one request plus two per case. A finding takes about 15.
 
 Only the scanned path is requested, and no body contains a request.
 
