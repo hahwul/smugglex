@@ -338,6 +338,21 @@ struct BaselineMeasurement {
     status_observations: Vec<Option<u16>>,
 }
 
+impl BaselineMeasurement {
+    /// Whether a sample was answered with this status line. A sample without a
+    /// status says nothing about later answers without one: the target may have
+    /// dropped a single connection back then and drop all of them now. Only a
+    /// target that never sent a status is compared by the line itself.
+    fn has_seen(&self, status_line: &str) -> bool {
+        match parse_status_code(status_line) {
+            Some(code) => self.status_observations.contains(&Some(code)),
+            None => {
+                self.status_observations.iter().all(Option::is_none) && self.status == status_line
+            }
+        }
+    }
+}
+
 /// One successful method-matched baseline response. The surrounding vector
 /// retains failed attempts as `None` so status voting still uses every probe.
 struct MethodBaselineSample {
@@ -2100,9 +2115,7 @@ struct TimingContext {
 impl TimingContext {
     /// Whether two measurements saw the target answer its baseline GET the same way.
     fn answers_like(&self, other: &TimingContext) -> bool {
-        self.baseline
-            .status_observations
-            .contains(&other.baseline.status_code)
+        self.baseline.has_seen(&other.baseline.status)
     }
 }
 
@@ -3691,6 +3704,23 @@ mod tests {
             "all baseline attempts contribute a status observation"
         );
         assert_eq!(baseline.status_code, Some(200));
+    }
+
+    #[test]
+    fn a_failed_baseline_sample_does_not_make_silence_expected() {
+        const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        for failed in [Err(SmugglexError::Io("reset".into())), answered("", 1)] {
+            let baseline = aggregate_baseline(vec![answered(OK, 1), failed, answered(OK, 1)])
+                .expect("survivors should yield a baseline");
+            assert!(baseline.has_seen("HTTP/1.1 200 OK"));
+            assert!(!baseline.has_seen("HTTP/1.1 403 Forbidden"));
+            assert!(!baseline.has_seen(""));
+        }
+        // A target that never sent a status has not changed when it still does not.
+        let baseline = aggregate_baseline(vec![answered("hello", 1), answered("hello", 1)])
+            .expect("samples should yield a baseline");
+        assert!(baseline.has_seen("hello"));
+        assert!(!baseline.has_seen(""));
     }
 
     #[test]

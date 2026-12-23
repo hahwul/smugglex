@@ -13,7 +13,6 @@ use super::{
 };
 use crate::error::Result;
 use crate::payloads::{ProbeDirection, format_cookies, format_custom_headers};
-use crate::utils::parse_status_code;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -313,12 +312,8 @@ async fn changed_answer(params: &CheckParams<'_>, timing: &TimingContext) -> Opt
         Ok(answer) => answer.response.lines().next().unwrap_or_default(),
         Err(error) => return Some(error.to_string()),
     };
-    let known = timing
-        .baseline
-        .status_observations
-        .contains(&parse_status_code(status_line));
     match status_line {
-        _ if known => None,
+        _ if timing.baseline.has_seen(status_line) => None,
         "" => Some("connection closed without an answer".to_string()),
         status_line => Some(status_line.to_string()),
     }
