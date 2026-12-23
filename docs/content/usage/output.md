@@ -49,7 +49,7 @@ In JSON mode, stdout contains only the JSON report. Every report has a `results`
 
 ```json
 {
-  "smugglex_version": "0.4.0",
+  "smugglex_version": "0.5.0",
   "timestamp": "...",
   "results": [
     { "target": "...", "checks": [...] },
