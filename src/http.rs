@@ -969,6 +969,11 @@ impl KeepAliveConnection {
 
     /// Write `request` in one go and read the next response.
     pub(crate) async fn ask(&mut self, request: &str) -> Reply {
+        self.ask_within(request, self.timeout).await
+    }
+
+    /// [`ask`](Self::ask), but wait for the response only up to `limit`.
+    pub(crate) async fn ask_within(&mut self, request: &str, limit: Duration) -> Reply {
         if self.verbose {
             println!("\n{}", "--- KEEP-ALIVE REQUEST ---".bold().blue());
             println!("{}", request.cyan());
@@ -982,11 +987,8 @@ impl KeepAliveConnection {
         if tokio::time::timeout(self.timeout, write).await.is_err() {
             return Reply::Silent;
         }
-        self.read(
-            is_head_request(request.trim_start().as_bytes()),
-            self.timeout,
-        )
-        .await
+        self.read(is_head_request(request.trim_start().as_bytes()), limit)
+            .await
     }
 
     /// Wait up to `limit` for a response nobody asked for.
@@ -1008,243 +1010,6 @@ impl KeepAliveConnection {
             .await
             .unwrap_or(Reply::Silent)
     }
-}
-
-/// Result of an Expect-based, two-phase HTTP/1.1 exchange.
-///
-/// `early_response` is a final (non-1xx) response received after the headers
-/// but before the body was written. `post_body_responses` contains up to two
-/// final responses observed after the body and follow-up request were sent.
-/// This shape is sufficient to distinguish a normal 100-continue exchange from
-/// a 0.CL response-queue shift without exposing the stream implementation.
-#[derive(Debug, Default)]
-pub struct ExpectContinueResult {
-    /// Final response received before the request body was sent.
-    pub early_response: Option<String>,
-    /// Informational responses such as `100 Continue`.
-    pub interim_responses: Vec<String>,
-    /// Final responses received after the body and follow-up were written.
-    pub post_body_responses: Vec<String>,
-    /// Whether the body write completed successfully.
-    pub body_sent: bool,
-    /// Whether the exchange hit its overall timeout while waiting for data.
-    pub timed_out: bool,
-    /// Non-fatal transport error after the connection was established.
-    pub transport_error: Option<String>,
-    /// Total duration of the exchange.
-    pub duration: Duration,
-}
-
-/// Parameters for [`expect_continue_sequence`].
-pub struct ExpectContinueParams<'a> {
-    /// Target hostname.
-    pub host: &'a str,
-    /// Target port.
-    pub port: u16,
-    /// Request headers including the terminating blank line.
-    pub headers: &'a str,
-    /// Request body sent after the early-response wait.
-    pub body: &'a str,
-    /// Follow-up request written immediately after the body.
-    pub followup: &'a str,
-    /// Maximum wait for a preliminary response.
-    pub early_wait: Duration,
-    /// Overall exchange timeout in seconds.
-    pub timeout: u64,
-    /// Whether to print raw exchange data.
-    pub verbose: bool,
-    /// Whether to use TLS.
-    pub use_tls: bool,
-}
-
-/// Send an HTTP/1.1 request in two phases: headers first, then body plus a
-/// follow-up request. The short wait between phases lets a scanner observe an
-/// early non-100 response produced by a broken `Expect`/Content-Length path.
-///
-/// The function intentionally returns partial observations for post-connect
-/// timeouts and resets. That is useful for desync diagnostics and avoids
-/// discarding an early response merely because the follow-up connection later
-/// stalled. Connection-establishment failures remain ordinary `Err` results.
-pub async fn expect_continue_sequence(
-    params: ExpectContinueParams<'_>,
-) -> Result<ExpectContinueResult> {
-    let started = Instant::now();
-    let timeout_duration = Duration::from_secs(params.timeout);
-    let mut stream = match tokio::time::timeout(
-        timeout_duration,
-        get_stream(params.host, params.port, params.use_tls),
-    )
-    .await
-    {
-        Ok(result) => result?,
-        Err(_) => return Err(SmugglexError::Timeout("request timed out".to_string())),
-    };
-
-    let mut result = ExpectContinueResult::default();
-    let mut carry = Vec::new();
-    let head_request = is_head_request(params.headers.as_bytes());
-    let followup_is_head = is_head_request(params.followup.as_bytes());
-
-    if params.verbose {
-        println!("\n{}", "--- EXPECT HEADERS ---".bold().blue());
-        println!("{}", params.headers.cyan());
-    }
-    let Some(remaining) = remaining_budget(started, timeout_duration) else {
-        result.timed_out = true;
-        result.duration = started.elapsed();
-        return Ok(result);
-    };
-    match tokio::time::timeout(remaining, stream.write_all(params.headers.as_bytes())).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            result.transport_error = Some(error.to_string());
-            result.duration = started.elapsed();
-            return Ok(result);
-        }
-        Err(_) => {
-            result.timed_out = true;
-            result.duration = started.elapsed();
-            return Ok(result);
-        }
-    }
-
-    // Wait only for an early response. If a valid 100 Continue arrives, the
-    // body is sent immediately; if nothing arrives, the client-side wait
-    // expires and the body is sent as well.
-    let early_started = Instant::now();
-    while let (Some(total_remaining), Some(early_remaining)) = (
-        remaining_budget(started, timeout_duration),
-        remaining_budget(early_started, params.early_wait),
-    ) {
-        let remaining = total_remaining.min(early_remaining);
-        match tokio::time::timeout(
-            remaining,
-            read_one_framed_for(&mut *stream, &mut carry, head_request),
-        )
-        .await
-        {
-            Ok(Ok(Some(response))) => {
-                if is_interim_response(&response) {
-                    result.interim_responses.push(bytes_to_string(response));
-                    // 100 Continue is the protocol's explicit permission to
-                    // send the body. Other 1xx responses remain interim, but
-                    // we continue waiting within the early-response window.
-                    if result
-                        .interim_responses
-                        .last()
-                        .and_then(|r| r.lines().next())
-                        .and_then(crate::utils::parse_status_code)
-                        == Some(100)
-                    {
-                        break;
-                    }
-                } else {
-                    result.early_response = Some(bytes_to_string(response));
-                    break;
-                }
-            }
-            Ok(Ok(None)) => {
-                result.transport_error = Some("connection closed before body".to_string());
-                result.duration = started.elapsed();
-                return Ok(result);
-            }
-            Ok(Err(error)) => {
-                result.transport_error = Some(error.to_string());
-                result.duration = started.elapsed();
-                return Ok(result);
-            }
-            Err(_) => break,
-        }
-    }
-
-    if params.verbose {
-        println!("\n{}", "--- EXPECT BODY ---".bold().blue());
-        println!("{}", params.body.cyan());
-        println!("\n{}", "--- EXPECT FOLLOW-UP ---".bold().blue());
-        println!("{}", params.followup.cyan());
-    }
-    let Some(remaining) = remaining_budget(started, timeout_duration) else {
-        result.timed_out = true;
-        result.duration = started.elapsed();
-        return Ok(result);
-    };
-    match tokio::time::timeout(remaining, stream.write_all(params.body.as_bytes())).await {
-        Ok(Ok(())) => result.body_sent = true,
-        Ok(Err(error)) => {
-            result.transport_error = Some(error.to_string());
-            result.duration = started.elapsed();
-            return Ok(result);
-        }
-        Err(_) => {
-            result.timed_out = true;
-            result.duration = started.elapsed();
-            return Ok(result);
-        }
-    }
-    let Some(remaining) = remaining_budget(started, timeout_duration) else {
-        result.timed_out = true;
-        result.duration = started.elapsed();
-        return Ok(result);
-    };
-    match tokio::time::timeout(remaining, stream.write_all(params.followup.as_bytes())).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            result.transport_error = Some(error.to_string());
-            result.duration = started.elapsed();
-            return Ok(result);
-        }
-        Err(_) => {
-            result.timed_out = true;
-            result.duration = started.elapsed();
-            return Ok(result);
-        }
-    }
-
-    // At most two final responses are relevant here: the setup/body response
-    // and the explicit follow-up. Stop after those so a healthy keep-alive
-    // server is not held open until the global timeout.
-    while result.post_body_responses.len() < 2 {
-        let Some(remaining) = remaining_budget(started, timeout_duration) else {
-            result.timed_out = true;
-            break;
-        };
-        let expected_head_response = if result.post_body_responses.is_empty() {
-            head_request
-        } else {
-            followup_is_head
-        };
-        match tokio::time::timeout(
-            remaining,
-            read_one_framed_for(&mut *stream, &mut carry, expected_head_response),
-        )
-        .await
-        {
-            Ok(Ok(Some(response))) => {
-                if is_interim_response(&response) {
-                    result.interim_responses.push(bytes_to_string(response));
-                } else {
-                    result.post_body_responses.push(bytes_to_string(response));
-                }
-            }
-            Ok(Ok(None)) => break,
-            Ok(Err(error)) => {
-                result.transport_error = Some(error.to_string());
-                break;
-            }
-            Err(_) => {
-                result.timed_out = true;
-                break;
-            }
-        }
-    }
-
-    result.duration = started.elapsed();
-    Ok(result)
-}
-
-fn remaining_budget(started: Instant, budget: Duration) -> Option<Duration> {
-    let remaining = budget.saturating_sub(started.elapsed());
-    (remaining > Duration::ZERO).then_some(remaining)
 }
 
 fn is_head_request(request: &[u8]) -> bool {
@@ -1682,13 +1447,6 @@ kJ8CRz+khnaPy0Io4PLR\n\
             "HTTP/1.1 407 Proxy Authentication Required\r\n"
         ));
         assert!(!connect_reply_ok("garbage\r\n"));
-    }
-
-    #[test]
-    fn remaining_budget_handles_large_durations_without_instant_overflow() {
-        let started = Instant::now();
-        assert!(remaining_budget(started, Duration::from_secs(u64::MAX)).is_some());
-        assert!(remaining_budget(started, Duration::ZERO).is_none());
     }
 
     #[tokio::test]

@@ -74,7 +74,6 @@ A check without a finding is not always a clean result. The `diagnostics` array 
 | `blocked_or_rate_limited` | The target stopped answering ordinary requests as before while this check was running. The check is incomplete |
 | `skipped:blocked_or_rate_limited` | The check did not run because an earlier one was blocked |
 | `skipped:cl_te_confirmed`, `skipped:te_cl_confirmed` | The check did not run because all its payloads would repeat a confirmed finding or corrupt other users' requests |
-| `skipped:cl_0_confirmed` | `0-cl` did not run because `cl-0` found a vulnerability, and its probes would mix up other users' responses on such a target |
 | `skipped_payloads:cl_te_confirmed=N`, `skipped_payloads:te_cl_confirmed=N` | `N` payloads were left out for the same reason |
 | `early_termination:header_reactive_stall` | The target stalls on the `Transfer-Encoding` header itself, so the check stopped sending payloads with that header |
 | `skipped_payloads:header_reactive=N` | `N` payloads were left out because their `Transfer-Encoding` line already stalled that way in an earlier check |
@@ -82,7 +81,8 @@ A check without a finding is not always a clean result. The `diagnostics` array 
 | `target_state_changed` | The target's answers changed during the second-request probe of `cl-te`, with or without a planted byte, or during `parser-discrepancy`. The check is incomplete |
 | `parser_baseline_no_response` | `parser-discrepancy` got no answer to an ordinary request |
 | `cl0_connection_not_reused:<case>` | The server did not answer a second request on the same connection, so `cl-0` could not test this case properly |
-| `cl0_baseline_unstable` | Ordinary requests are answered differently from one time to the next, so `cl-0` stopped |
+| `cl0_baseline_unstable`, `zero_cl_baseline_unstable` | Ordinary requests are answered differently from one time to the next, so `cl-0` or `0-cl` stopped |
+| `zero_cl_no_early_response:<case>` | The server waited for the request body, so `0-cl` had nothing to test in this case. Another path may answer earlier |
 
 The pages of the [checks](/checks/) list the diagnostics that only one check uses.
 

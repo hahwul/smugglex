@@ -938,6 +938,7 @@ async fn test_ban_during_an_opt_in_check_stops_the_later_ones() {
         (6, ["parser-discrepancy", "cl-0", "0-cl"].as_slice()),
         // Right after the baseline.
         (1, ["cl-0", "0-cl"].as_slice()),
+        (1, ["0-cl"].as_slice()),
     ] {
         let (url, seen) = start_banning_server(allowed).await;
         let list = selected.join(",");

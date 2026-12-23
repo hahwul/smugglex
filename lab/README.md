@@ -8,7 +8,7 @@ pipeline.
 | Program | Question it answers | Targets |
 |---------|---------------------|---------|
 | [`validate.cr`](validate.cr) | Does the `cl-te` check reach the right verdict **through the intended signal**? | 20 scripted backends, one per detection pathway |
-| [`bench.cr`](bench.cr) | Does a **default scan** report the right check type, and **how many requests** does it cost? | 23 servers, including real two-tier chains, h2c tunnels and TLS HTTP/2 |
+| [`bench.cr`](bench.cr) | Does a **default scan** report the right check type, and **how many requests** does it cost? | 26 servers, including real two-tier chains, h2c tunnels and TLS HTTP/2 |
 
 [`support.cr`](support.cr) holds what both share. For a chain to scan by hand,
 see [`desync/`](desync/README.md).
@@ -173,8 +173,8 @@ Scenario.new(
 Runs the default check set (`smugglex --json --timeout 3 <url>`) and asserts
 per target which check types must be reported, which must not be, and the
 maximum number of connections. smugglex sends one request per connection, so
-that is the request count. Only `cl-0` reuses connections: it sends two requests
-on each one after the baseline.
+that is the request count. Only `cl-0` and `0-cl` reuse connections: they send up to
+two requests on each one after the baseline.
 
 | Target | What it is | Must report | Must not report |
 |---|---|---|---|
@@ -201,12 +201,15 @@ on each one after the baseline.
 | `cl0_clean` | Single server | | anything |
 | `cl0_chain` | CL front-end → back-end that ignores all bodies | `cl-0` *(signal `cl0_parsed_by_back_end`)* | |
 | `cl0_single` | Single server that ignores all bodies | `cl-0` *(signal `cl0_parsed_by_front_end`)* | |
+| `zerocl_clean` | Single server | *(note `zero_cl_no_early_response:get`)* | anything |
+| `zerocl_cl0` | Same chain as `cl0_chain`, scanned with `0-cl` | | anything |
+| `zerocl_chain` | Front-end that misses `Content-Length : N` → back-end that reads it, but answers before the body | `0-cl` *(signal `early_response_before_body`)* | |
 
 The chains are real: the front-end parses, frames and forwards each request over
 one pooled upstream connection, and answers 504 after 2 s without a response.
-The TLS targets are scanned with `-k`. They, the `header_*` and the `cl0_*` targets
-are scanned with only the check they are about (`-c h2-downgrade`, `-c h2c`,
-`-c parser-discrepancy` or `-c cl-0`). A *note* is a diagnostic that has to be in the
+The TLS targets are scanned with `-k`. They, the `header_*`, the `cl0_*` and the
+`zerocl_*` targets are scanned with only the check they are about (`-c h2-downgrade`,
+`-c h2c`, `-c parser-discrepancy`, `-c cl-0` or `-c 0-cl`). A *note* is a diagnostic that has to be in the
 report: it shows that the target was clean for the right reason.
 
 ## Reading the table

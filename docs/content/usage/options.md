@@ -50,7 +50,7 @@ The checks of one target share what they learn. If the target starts blocking or
 
 `cl-0` is an opt-in same-connection response-queue probe. It requires a control sequence and repeated response shift before reporting a finding.
 
-`0-cl` is an opt-in `Expect: 100-continue`/body-pause probe. It reports only when an early response and a reproducible post-body response-queue change are both observed; a deadlock alone is recorded as a diagnostic.
+`0-cl` is opt-in. It holds back a request body and needs a path that the server answers without waiting for it, such as a static file or a redirect. A deadlock alone is recorded as a diagnostic. See [0.CL](/checks/0-cl/).
 
 `h2-downgrade` speaks real HTTP/2 (ALPN `h2`) to detect H2.CL / H2.TE and only runs on `https` targets; it connects directly and does not route through `--proxy`.
 

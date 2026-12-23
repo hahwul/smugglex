@@ -13,24 +13,24 @@
 //! every user of it would get the answer meant for somebody else.
 
 use crate::error::Result;
-use crate::http::{
-    ExpectContinueParams, ExpectContinueResult, KeepAliveConnection, Reply,
-    expect_continue_sequence, send_request,
-};
+use crate::http::{KeepAliveConnection, Reply, send_request};
 use crate::model::{CheckResult, Confidence};
-use crate::payloads::{format_cookies, format_custom_headers};
 use crate::scanner::{BLOCK_RECHECK_PAUSE, BLOCKED, ordinary_headers, response_body_length};
 use crate::utils::parse_status_code;
 use chrono::Utc;
 use indicatif::ProgressBar;
 use std::time::{Duration, Instant};
 
+mod zero_cl;
+
+pub use zero_cl::run_zero_cl_check;
+
 /// Number of repeated control/attack sequences required after the first
 /// candidate.  A one-off shifted response is too easy to produce with a
 /// flaky keep-alive connection or an ordinary pipelining implementation.
 const CONFIRMATION_RUNS: usize = 2;
 
-/// Sequences a CL.0 candidate has to pass after its first attack: that one's
+/// Sequences a candidate has to pass after its first attack: that one's
 /// control and [`CONFIRMATION_RUNS`] more pairs. The order is irregular on
 /// purpose. Strict alternation runs in step with a load balancer that switches
 /// between two servers, and each would then see only attacks or only controls.
@@ -43,7 +43,7 @@ const CONFIRMATION_STEPS: [Step; 5] = [
     Step::Control,
 ];
 
-/// Ordinary requests a CL.0 candidate is compared with besides the baseline.
+/// Ordinary requests a candidate is compared with besides the baseline.
 const EXTRA_BASELINES: usize = 2;
 
 /// Shortest wait for a second answer that shows that the scanner's own
@@ -62,11 +62,7 @@ const BODY_DIVERGENCE_PCT: usize = 75;
 /// Minimum body size before a size ratio is considered meaningful.
 const BODY_DIVERGENCE_MIN_BYTES: usize = 32;
 
-/// Wait for an early response after sending an Expect header, while leaving
-/// enough of the caller's timeout for the body and follow-up exchange.
-const ZERO_CL_EARLY_WAIT_MS: u64 = 500;
-
-/// Parameters for the opt-in same-connection CL.0 check.
+/// Parameters for the opt-in same-connection checks `cl-0` and `0-cl`.
 pub struct ConnectionDesyncParams<'a> {
     /// Progress bar for scan status.
     pub pb: &'a ProgressBar,
@@ -90,7 +86,7 @@ pub struct ConnectionDesyncParams<'a> {
     pub verbose: bool,
     /// Whether to use TLS.
     pub use_tls: bool,
-    /// Limit the number of CL.0 cases.  The default corpus is intentionally
+    /// Limit the number of cases.  The default corpus is intentionally
     /// small; this option is still honoured for consistent CLI behavior.
     pub max_payloads: Option<usize>,
     /// Delay between repeated connection sequences, in milliseconds.
@@ -169,13 +165,15 @@ enum TargetState {
 }
 
 #[derive(Debug)]
-enum Cl0Outcome {
+enum Outcome {
     /// Nothing found, with a diagnostic if the case was not tested as intended.
     Clean(Option<String>),
     /// The follow-up was answered as usual, but only on a connection of its own.
     NotReused(String),
+    /// Not testable, and neither are the other cases.
+    Untestable(String),
     /// Nothing the target answers from here on can be trusted.
-    Stop(&'static str),
+    Stop(TargetState),
     Finding {
         shifted: ResponseObservation,
         first: Exchange,
@@ -188,16 +186,6 @@ struct ResponseObservation {
     status_line: String,
     status_code: Option<u16>,
     body_length: usize,
-}
-
-#[derive(Debug, Clone)]
-struct ZeroClCase {
-    name: &'static str,
-    attack_headers: String,
-    control_headers: String,
-    attack_body: String,
-    control_body: String,
-    followup_request: String,
 }
 
 /// Run a conservative, opt-in CL.0 probe.
@@ -222,58 +210,44 @@ pub async fn run_cl0_check(params: ConnectionDesyncParams<'_>) -> Result<CheckRe
         ));
     }
 
-    // Establish the expected response for the follow-up on a fresh
-    // connection.  A missing baseline makes a shifted response impossible
-    // to interpret, so it is surfaced distinctly to the caller.
-    let (baseline_raw, baseline_duration) = send_request(
-        params.host,
-        params.port,
-        &build_cl0_followup(&params, "close"),
-        params.timeout,
-        params.verbose,
-        params.use_tls,
-    )
-    .await?;
-    let baseline = observe_response(&baseline_raw);
-    let cases = build_cases(&params, baseline.status_code);
-    if baseline.status_line.is_empty() || baseline.status_code.is_none() {
+    let probe = Probe::start(&params).await?;
+    let cases = build_cases(&params, probe.baseline.status_code);
+    if probe.baseline.status_code.is_none() {
         return Ok(clean_result(
             "cl0_baseline_no_response",
             "cl-0",
             &cases[0].attack,
             None,
-            baseline_duration.as_millis() as u64,
+            probe.baseline_duration.as_millis() as u64,
             0,
             Vec::new(),
         ));
     }
-    let probe = Cl0Probe {
-        params: &params,
-        followup: build_cl0_followup(&params, "close"),
-        baseline,
-        baseline_duration,
-    };
 
     let mut diagnostics = Vec::new();
     let mut not_reused = 0;
     for (case_index, case) in cases.iter().enumerate() {
         match probe.test(case).await {
-            Cl0Outcome::Clean(diagnostic) => {
+            Outcome::Clean(diagnostic) => {
                 not_reused = 0;
                 diagnostics.extend(diagnostic);
             }
-            Cl0Outcome::NotReused(diagnostic) => {
+            Outcome::NotReused(diagnostic) => {
                 diagnostics.push(diagnostic);
                 not_reused += 1;
                 if not_reused == NOT_REUSED_LIMIT {
                     break;
                 }
             }
-            Cl0Outcome::Stop(reason) => {
-                diagnostics.push(reason.to_string());
+            Outcome::Untestable(diagnostic) => {
+                diagnostics.push(diagnostic);
                 break;
             }
-            Cl0Outcome::Finding {
+            Outcome::Stop(state) => {
+                diagnostics.push(stop_reason(state, "cl0_baseline_unstable"));
+                break;
+            }
+            Outcome::Finding {
                 shifted,
                 first,
                 parser,
@@ -286,7 +260,7 @@ pub async fn run_cl0_check(params: ConnectionDesyncParams<'_>) -> Result<CheckRe
         "cl-0",
         &cases[0].attack,
         None,
-        baseline_duration.as_millis() as u64,
+        probe.baseline_duration.as_millis() as u64,
         0,
         diagnostics,
     );
@@ -294,16 +268,38 @@ pub async fn run_cl0_check(params: ConnectionDesyncParams<'_>) -> Result<CheckRe
     Ok(result)
 }
 
-/// The CL.0 check of one target after its baseline is known.
-struct Cl0Probe<'a> {
+/// A check of one target after its baseline is known.
+struct Probe<'a> {
     params: &'a ConnectionDesyncParams<'a>,
     followup: String,
     baseline: ResponseObservation,
     baseline_duration: Duration,
 }
 
-impl Cl0Probe<'_> {
-    async fn test(&self, case: &Cl0Case) -> Cl0Outcome {
+impl<'a> Probe<'a> {
+    /// Establish the expected answer to the follow-up on a fresh connection. A
+    /// missing one makes a shifted answer impossible to interpret, so callers
+    /// have to look at its status before they go on.
+    async fn start(params: &'a ConnectionDesyncParams<'a>) -> Result<Self> {
+        let followup = build_followup(params, "close");
+        let (raw, baseline_duration) = send_request(
+            params.host,
+            params.port,
+            &followup,
+            params.timeout,
+            params.verbose,
+            params.use_tls,
+        )
+        .await?;
+        Ok(Self {
+            params,
+            followup,
+            baseline: observe_response(&raw),
+            baseline_duration,
+        })
+    }
+
+    async fn test(&self, case: &Cl0Case) -> Outcome {
         let note = |what: &str| format!("{what}:{}", case.name);
         if case.length_field != LengthField::Plain {
             // A front-end that does not know an odd spelling reads the body as a
@@ -312,12 +308,12 @@ impl Cl0Probe<'_> {
             match self.locate_parser(case, None).await {
                 Some(Parser::BackEnd) => {}
                 Some(Parser::FrontEnd) => {
-                    return Cl0Outcome::Clean(Some(note("cl0_length_field_ignored")));
+                    return Outcome::Clean(Some(note("cl0_length_field_ignored")));
                 }
                 Some(Parser::Unknown) => {
-                    return Cl0Outcome::NotReused(note("cl0_connection_not_reused"));
+                    return Outcome::NotReused(note("cl0_connection_not_reused"));
                 }
-                None => return Cl0Outcome::Clean(None),
+                None => return Outcome::Clean(None),
             }
         }
         let first = match self.exchange(&case.attack).await {
@@ -331,9 +327,9 @@ impl Cl0Probe<'_> {
         let shifted = match &first.followup {
             Some(answer) if self.is_ordinary(answer) => {
                 return match (&first.setup, first.reused) {
-                    (Some(_), true) => Cl0Outcome::Clean(None),
-                    (Some(_), false) => Cl0Outcome::NotReused(note("cl0_connection_not_reused")),
-                    (None, _) => Cl0Outcome::NotReused(note("cl0_setup_unanswered")),
+                    (Some(_), true) => Outcome::Clean(None),
+                    (Some(_), false) => Outcome::NotReused(note("cl0_connection_not_reused")),
+                    (None, _) => Outcome::NotReused(note("cl0_setup_unanswered")),
                 };
             }
             Some(answer) if first.setup.is_some() && self.is_evidence(answer) => answer.clone(),
@@ -342,12 +338,8 @@ impl Cl0Probe<'_> {
             }
         };
 
-        for _ in 0..EXTRA_BASELINES {
-            self.pause().await;
-            match self.target_state().await {
-                TargetState::AsBefore => {}
-                state => return stop(state),
-            }
+        if let Some(stop) = self.repeat_baseline().await {
+            return stop;
         }
 
         // A shift that reached a separate connection must have travelled through
@@ -362,7 +354,7 @@ impl Cl0Probe<'_> {
             return self.explained_by_target(not_reproduced).await;
         };
         if case.length_field != LengthField::Plain && parser != Parser::BackEnd {
-            return Cl0Outcome::Clean(Some(note("cl0_length_field_ignored")));
+            return Outcome::Clean(Some(note("cl0_length_field_ignored")));
         }
 
         for step in CONFIRMATION_STEPS {
@@ -383,7 +375,7 @@ impl Cl0Probe<'_> {
                 return self.explained_by_target(diagnostic).await;
             }
         }
-        Cl0Outcome::Finding {
+        Outcome::Finding {
             shifted,
             first,
             parser,
@@ -468,7 +460,7 @@ impl Cl0Probe<'_> {
         {
             // Without `Connection: close`, or the end of the connection would
             // look the same in both cases.
-            let followup = build_cl0_followup(self.params, "keep-alive");
+            let followup = build_followup(self.params, "keep-alive");
             let reply = connection.ask(&format!("\r\n\r\n{followup}")).await;
             if let Reply::Answer(raw) = reply {
                 let closing = announces_close(&raw);
@@ -522,6 +514,18 @@ impl Cl0Probe<'_> {
         !is_refusal(answer) && !response_difference_signals(&self.baseline, answer).is_empty()
     }
 
+    /// Compare a candidate with more ordinary requests than the baseline.
+    async fn repeat_baseline(&self) -> Option<Outcome> {
+        for _ in 0..EXTRA_BASELINES {
+            self.pause().await;
+            match self.target_state().await {
+                TargetState::AsBefore => {}
+                state => return Some(Outcome::Stop(state)),
+            }
+        }
+        None
+    }
+
     async fn target_state(&self) -> TargetState {
         match self.followup_alone().await {
             Some(answer) if self.is_ordinary(&answer) => TargetState::AsBefore,
@@ -532,7 +536,7 @@ impl Cl0Probe<'_> {
 
     /// An answer did not fit. If ordinary requests are not answered as before
     /// either, that is why, and the check cannot go on.
-    async fn explained_by_target(&self, diagnostic: String) -> Cl0Outcome {
+    async fn explained_by_target(&self, diagnostic: String) -> Outcome {
         let delay = Duration::from_millis(self.params.delay);
         let mut state = TargetState::AsBefore;
         for pause in [delay, delay.max(BLOCK_RECHECK_PAUSE)] {
@@ -543,8 +547,8 @@ impl Cl0Probe<'_> {
             }
         }
         match state {
-            TargetState::AsBefore => Cl0Outcome::Clean(Some(diagnostic)),
-            state => stop(state),
+            TargetState::AsBefore => Outcome::Clean(Some(diagnostic)),
+            state => Outcome::Stop(state),
         }
     }
 
@@ -561,47 +565,65 @@ impl Cl0Probe<'_> {
             Parser::FrontEnd => (Confidence::Medium, "cl0_parsed_by_front_end"),
             Parser::Unknown => (Confidence::Medium, "cl0_parser_unknown"),
         };
-        let connection_signal = if first.reused {
-            "same_connection_followup"
-        } else {
-            "separate_connection_followup"
-        };
-        let mut detection_signals = vec![
-            connection_signal.to_string(),
+        let signals = vec![
             "cl0_response_queue_shift".to_string(),
             "cl0_control_matches_baseline".to_string(),
             format!("cl0_confirmation_runs={CONFIRMATION_RUNS}"),
             parser_signal.to_string(),
         ];
-        detection_signals.extend(response_difference_signals(&self.baseline, shifted));
         CheckResult {
             check_type: "cl-0".to_string(),
-            vulnerable: true,
             payload_index: Some(case_index),
-            normal_status: self.baseline.status_line.clone(),
-            attack_status: Some(shifted.status_line.clone()),
-            normal_duration_ms: self.baseline_duration.as_millis() as u64,
-            attack_duration_ms: Some(first.duration.as_millis() as u64),
-            timestamp: Utc::now().to_rfc3339(),
             payload: Some(format!(
                 "{}\n\n-- follow-up request --\n{}",
                 case.attack, self.followup
             )),
             confidence: Some(confidence),
-            detection_signals,
             diagnostics: vec![format!(
                 "cl0_case={}; baseline_status={}",
                 case.name, self.baseline.status_line
             )],
+            ..self.vulnerable(shifted, first, signals)
+        }
+    }
+
+    /// What the findings of both checks have in common.
+    fn vulnerable(
+        &self,
+        shifted: &ResponseObservation,
+        first: &Exchange,
+        signals: Vec<String>,
+    ) -> CheckResult {
+        let connection_signal = if first.reused {
+            "same_connection_followup"
+        } else {
+            "separate_connection_followup"
+        };
+        let mut detection_signals = vec![connection_signal.to_string()];
+        detection_signals.extend(signals);
+        detection_signals.extend(response_difference_signals(&self.baseline, shifted));
+        CheckResult {
+            check_type: String::new(),
+            vulnerable: true,
+            payload_index: None,
+            normal_status: self.baseline.status_line.clone(),
+            attack_status: Some(shifted.status_line.clone()),
+            normal_duration_ms: self.baseline_duration.as_millis() as u64,
+            attack_duration_ms: Some(first.duration.as_millis() as u64),
+            timestamp: Utc::now().to_rfc3339(),
+            payload: None,
+            confidence: None,
+            detection_signals,
+            diagnostics: Vec::new(),
         }
     }
 }
 
-fn stop(state: TargetState) -> Cl0Outcome {
-    Cl0Outcome::Stop(match state {
-        TargetState::Varying => "cl0_baseline_unstable",
-        TargetState::Refusing | TargetState::AsBefore => BLOCKED,
-    })
+fn stop_reason(state: TargetState, unstable: &str) -> String {
+    match state {
+        TargetState::Varying => unstable.to_string(),
+        TargetState::Refusing | TargetState::AsBefore => BLOCKED.to_string(),
+    }
 }
 
 fn answer(reply: Reply) -> Option<ResponseObservation> {
@@ -628,180 +650,6 @@ fn announces_close(response: &str) -> bool {
         .any(|(name, value)| {
             name.eq_ignore_ascii_case("connection") && value.trim().eq_ignore_ascii_case("close")
         })
-}
-
-/// Run a conservative, opt-in 0.CL probe.
-///
-/// A plain timeout is deliberately not considered a finding: 0.CL commonly
-/// produces only a deadlock.  This check requires a non-100 response before
-/// the body, a control sequence that behaves normally, and a reproducible
-/// response change after the body and follow-up are sent.
-pub async fn run_zero_cl_check(params: ConnectionDesyncParams<'_>) -> Result<CheckResult> {
-    params.pb.set_message(format!(
-        "[{}/{}] checking 0-cl",
-        params.current_check, params.total_checks
-    ));
-
-    let cases = build_zero_cl_cases(&params);
-    if cases.is_empty() {
-        return Ok(clean_result(
-            "zero_cl_no_probe_cases",
-            "0-cl",
-            "",
-            None,
-            0,
-            0,
-            Vec::new(),
-        ));
-    }
-
-    let (baseline_raw, baseline_duration) = send_request(
-        params.host,
-        params.port,
-        &cases[0].followup_request,
-        params.timeout,
-        params.verbose,
-        params.use_tls,
-    )
-    .await?;
-    let baseline = observe_response(&baseline_raw);
-    if baseline.status_line.is_empty() || baseline.status_code.is_none() {
-        return Ok(clean_result(
-            "zero_cl_baseline_no_response",
-            "0-cl",
-            &cases[0].attack_headers,
-            None,
-            baseline_duration.as_millis() as u64,
-            0,
-            Vec::new(),
-        ));
-    }
-
-    let mut diagnostics = Vec::new();
-    for (case_index, case) in cases.iter().enumerate() {
-        let mut reproduced = true;
-        let mut last_attack: Option<ExpectContinueResult> = None;
-        let mut last_signals = Vec::new();
-
-        for run_index in 0..=CONFIRMATION_RUNS {
-            if run_index > 0 && params.delay > 0 {
-                tokio::time::sleep(Duration::from_millis(params.delay)).await;
-            }
-
-            let control = match expect_continue_sequence(ExpectContinueParams {
-                host: params.host,
-                port: params.port,
-                headers: &case.control_headers,
-                body: &case.control_body,
-                followup: &case.followup_request,
-                early_wait: Duration::from_millis(ZERO_CL_EARLY_WAIT_MS),
-                timeout: params.timeout,
-                verbose: params.verbose,
-                use_tls: params.use_tls,
-            })
-            .await
-            {
-                Ok(observation) => observation,
-                Err(error) => {
-                    reproduced = false;
-                    diagnostics.push(format!(
-                        "zero_cl_control_sequence_error:{}:{}",
-                        case.name, error
-                    ));
-                    break;
-                }
-            };
-            let attack = match expect_continue_sequence(ExpectContinueParams {
-                host: params.host,
-                port: params.port,
-                headers: &case.attack_headers,
-                body: &case.attack_body,
-                followup: &case.followup_request,
-                early_wait: Duration::from_millis(ZERO_CL_EARLY_WAIT_MS),
-                timeout: params.timeout,
-                verbose: params.verbose,
-                use_tls: params.use_tls,
-            })
-            .await
-            {
-                Ok(observation) => observation,
-                Err(error) => {
-                    reproduced = false;
-                    diagnostics.push(format!(
-                        "zero_cl_attack_sequence_error:{}:{}",
-                        case.name, error
-                    ));
-                    break;
-                }
-            };
-
-            let signals = zero_cl_signals(&baseline, &control, &attack);
-            if signals.is_empty() {
-                reproduced = false;
-                diagnostics.push(format!(
-                    "zero_cl_no_confirmed_queue_shift:{}:run={}",
-                    case.name, run_index
-                ));
-                break;
-            }
-            last_signals = signals;
-            last_attack = Some(attack);
-        }
-
-        if reproduced {
-            let attack = last_attack.expect("a reproduced case has an attack observation");
-            let early_response = attack
-                .early_response
-                .as_deref()
-                .map(observe_response)
-                .expect("a 0.CL finding has an early response");
-            let early_status_line = early_response.status_line.clone();
-            let mut detection_signals = vec![
-                "expect_early_response_before_body".to_string(),
-                "zero_cl_response_queue_shift".to_string(),
-                "zero_cl_control_matches_baseline".to_string(),
-                format!("zero_cl_confirmation_runs={}", CONFIRMATION_RUNS),
-            ];
-            detection_signals.extend(last_signals);
-            return Ok(CheckResult {
-                check_type: "0-cl".to_string(),
-                vulnerable: true,
-                payload_index: Some(case_index),
-                normal_status: baseline.status_line.clone(),
-                attack_status: Some(early_status_line.clone()),
-                normal_duration_ms: baseline_duration.as_millis() as u64,
-                attack_duration_ms: Some(attack.duration.as_millis() as u64),
-                timestamp: Utc::now().to_rfc3339(),
-                payload: Some(format!(
-                    "{}{}\n\n-- follow-up request --\n{}",
-                    case.attack_headers, case.attack_body, case.followup_request
-                )),
-                confidence: Some(Confidence::High),
-                detection_signals,
-                diagnostics: vec![format!(
-                    "zero_cl_case={}; early_response_status={}; post_body_response_count={}",
-                    case.name,
-                    early_status_line,
-                    attack.post_body_responses.len()
-                )],
-            });
-        }
-    }
-
-    if diagnostics.is_empty() {
-        diagnostics.push("zero_cl_no_confirmed_response_queue_shift".to_string());
-    }
-    let mut result = clean_result(
-        "zero_cl_no_confirmed_response_queue_shift",
-        "0-cl",
-        &cases[0].attack_headers,
-        None,
-        baseline_duration.as_millis() as u64,
-        0,
-        diagnostics,
-    );
-    result.normal_status = baseline.status_line;
-    Ok(result)
 }
 
 fn clean_result(
@@ -882,75 +730,17 @@ fn build_cases(params: &ConnectionDesyncParams<'_>, baseline_status: Option<u16>
     .collect()
 }
 
-fn build_zero_cl_cases(params: &ConnectionDesyncParams<'_>) -> Vec<ZeroClCase> {
-    let inner_requests = [
-        (
-            "standard-expect",
-            "Content-Length: {length}\r\nExpect: 100-continue",
-        ),
-        (
-            "space-before-cl-colon",
-            "Content-Length : {length}\r\nExpect: 100-continue",
-        ),
-        (
-            "obfuscated-expect",
-            "Content-Length: {length}\r\nExpect: y 100-continue",
-        ),
-        (
-            "tab-after-cl-colon",
-            "Content-Length:\t{length}\r\nExpect: 100-continue",
-        ),
-    ];
-    let max_cases = params.max_payloads.unwrap_or(inner_requests.len());
-    inner_requests
-        .into_iter()
-        .take(max_cases)
-        .map(|(name, framing_headers)| {
-            let inner = format!(
-                "GET /__smugglex_0cl_probe?case={} HTTP/1.1\r\nHost: {}\r\nX-Smugglex-0CL: 1\r\n\r\n",
-                name, params.authority
-            );
-            let control_body = "A".repeat(inner.len());
-            let attack_headers = build_expect_headers(
-                params,
-                framing_headers.replace("{length}", &inner.len().to_string()),
-            );
-            let control_headers = build_expect_headers(
-                params,
-                framing_headers.replace("{length}", &control_body.len().to_string()),
-            );
-            ZeroClCase {
-                name,
-                attack_headers,
-                control_headers,
-                attack_body: inner,
-                control_body,
-                followup_request: build_followup_request(
-                    params.path,
-                    params.authority,
-                    params.custom_headers,
-                    params.cookies,
-                ),
-            }
-        })
-        .collect()
-}
-
-fn build_expect_headers(params: &ConnectionDesyncParams<'_>, framing_headers: String) -> String {
-    let custom = format_custom_headers(params.custom_headers);
-    let cookie = format_cookies(params.cookies);
-    format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\n{}{}Connection: keep-alive\r\nContent-Type: application/x-www-form-urlencoded\r\n{}\r\n\r\n",
-        params.method, params.path, params.authority, custom, cookie, framing_headers
-    )
-}
-
 fn build_setup_request(
     params: &ConnectionDesyncParams<'_>,
     method: &str,
     length_field: LengthField,
     body: &str,
 ) -> String {
+    build_setup_head(params, method, &length_field.line(body.len())) + body
+}
+
+/// `framing` holds complete header lines.
+fn build_setup_head(params: &ConnectionDesyncParams<'_>, method: &str, framing: &str) -> String {
     let headers = ordinary_headers(params.custom_headers, params.cookies);
     let content_type = if has_header(params.custom_headers, "content-type") {
         ""
@@ -958,10 +748,8 @@ fn build_setup_request(
         "Content-Type: application/x-www-form-urlencoded\r\n"
     };
     format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\n{headers}{NO_CACHE}Connection: keep-alive\r\n{content_type}{}\r\n{body}",
-        params.path,
-        params.authority,
-        length_field.line(body.len())
+        "{method} {} HTTP/1.1\r\nHost: {}\r\n{headers}{NO_CACHE}Connection: keep-alive\r\n{content_type}{framing}\r\n",
+        params.path, params.authority,
     )
 }
 
@@ -977,23 +765,11 @@ fn has_header(headers: &[String], name: &str) -> bool {
 /// vulnerable target the one to the follow-up belongs to another request.
 const NO_CACHE: &str = "Cache-Control: no-cache, no-store\r\n";
 
-fn build_cl0_followup(params: &ConnectionDesyncParams<'_>, connection: &str) -> String {
+fn build_followup(params: &ConnectionDesyncParams<'_>, connection: &str) -> String {
     let headers = ordinary_headers(params.custom_headers, params.cookies);
     format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\n{headers}{NO_CACHE}Connection: {connection}\r\nX-Smugglex-Followup: 1\r\n\r\n",
         params.path, params.authority
-    )
-}
-
-fn build_followup_request(
-    path: &str,
-    authority: &str,
-    custom_headers: &[String],
-    cookies: &[String],
-) -> String {
-    let headers = ordinary_headers(custom_headers, cookies);
-    format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\n{headers}Connection: close\r\nX-Smugglex-Followup: 1\r\n\r\n"
     )
 }
 
@@ -1045,73 +821,11 @@ fn body_structurally_diverges(left: usize, right: usize) -> bool {
     smaller.saturating_mul(100) < larger.saturating_mul(BODY_DIVERGENCE_PCT)
 }
 
-fn zero_cl_signals(
-    baseline: &ResponseObservation,
-    control: &ExpectContinueResult,
-    attack: &ExpectContinueResult,
-) -> Vec<String> {
-    let Some(early_raw) = attack.early_response.as_deref() else {
-        return Vec::new();
-    };
-    if !attack.body_sent || attack.transport_error.is_some() {
-        return Vec::new();
-    }
-    let early = observe_response(early_raw);
-    if early.status_code.is_none() || early.status_code.is_some_and(|code| code < 200) {
-        return Vec::new();
-    }
-
-    // A normal endpoint that rejects both the control and attack before the
-    // body is sent is not evidence of 0.CL. Compare the early responses when
-    // both paths produced one.
-    if let Some(control_early_raw) = control.early_response.as_deref()
-        && responses_equivalent(&early, &observe_response(control_early_raw))
-    {
-        return Vec::new();
-    }
-
-    let Some(control_followup) = control
-        .post_body_responses
-        .get(1)
-        .map(|s| observe_response(s))
-    else {
-        return Vec::new();
-    };
-    if !responses_equivalent(baseline, &control_followup) {
-        return Vec::new();
-    }
-
-    // Once the body is released, the hidden request should occupy a response
-    // slot that a normal control sequence does not have. A deadlock with no
-    // post-body response is intentionally rejected as insufficient evidence.
-    let shifted = attack
-        .post_body_responses
-        .iter()
-        .map(|response| observe_response(response))
-        .find(|response| {
-            response.status_code.is_some() && !responses_equivalent(baseline, response)
-        });
-    let Some(shifted) = shifted else {
-        return Vec::new();
-    };
-
-    let mut signals = vec![
-        "early_response_before_body".to_string(),
-        "control_followup_matches_baseline".to_string(),
-    ];
-    let difference_signals = response_difference_signals(baseline, &shifted);
-    if difference_signals.is_empty() {
-        return Vec::new();
-    }
-    signals.extend(difference_signals);
-    signals
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn params<'a>(
+    pub(super) fn params<'a>(
         pb: &'a ProgressBar,
         headers: &'a [String],
         cookies: &'a [String],
@@ -1186,7 +900,7 @@ mod tests {
             assert!(case.attack.ends_with("\r\nX-Smugglex: "));
             assert!(case.control.ends_with("\r\n\r\n\r\n"));
         }
-        let followup = build_cl0_followup(&p, "close");
+        let followup = build_followup(&p, "close");
         assert_eq!(followup.matches("Connection: ").count(), 1);
         assert!(!followup.contains("999"));
     }
@@ -1239,96 +953,5 @@ mod tests {
         let baseline = observe_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
         let malformed = observe_response("not an HTTP response\r\n\r\nlarge body");
         assert!(response_difference_signals(&baseline, &malformed).is_empty());
-    }
-
-    #[test]
-    fn zero_cl_cases_keep_control_and_attack_lengths_equal() {
-        let headers = vec!["Authorization: Bearer test".to_string()];
-        let cookies = Vec::new();
-        let pb = ProgressBar::hidden();
-        let mut p = params(&pb, &headers, &cookies);
-        p.max_payloads = Some(4);
-        let cases = build_zero_cl_cases(&p);
-        assert_eq!(cases.len(), 4);
-        for case in cases {
-            let attack_len = case.attack_headers.lines().find_map(|line| {
-                line.strip_prefix("Content-Length: ")
-                    .or_else(|| line.strip_prefix("Content-Length : "))
-                    .or_else(|| line.strip_prefix("Content-Length:\t"))
-            });
-            let control_len = case.control_headers.lines().find_map(|line| {
-                line.strip_prefix("Content-Length: ")
-                    .or_else(|| line.strip_prefix("Content-Length : "))
-                    .or_else(|| line.strip_prefix("Content-Length:\t"))
-            });
-            assert_eq!(attack_len, control_len);
-            assert_eq!(
-                attack_len.unwrap().parse::<usize>().unwrap(),
-                case.attack_body.len()
-            );
-            assert_eq!(case.control_body.len(), case.attack_body.len());
-            assert!(case.attack_headers.contains("Expect:"));
-        }
-    }
-
-    #[test]
-    fn zero_cl_requires_early_response_and_post_body_shift() {
-        let baseline = observe_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
-        let control = ExpectContinueResult {
-            interim_responses: vec!["HTTP/1.1 100 Continue\r\n\r\n".to_string()],
-            post_body_responses: vec![
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
-                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_string(),
-            ],
-            body_sent: true,
-            ..Default::default()
-        };
-        let attack = ExpectContinueResult {
-            early_response: Some("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()),
-            post_body_responses: vec![
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
-            ],
-            body_sent: true,
-            ..Default::default()
-        };
-        let signals = zero_cl_signals(&baseline, &control, &attack);
-        assert!(signals.iter().any(|s| s == "early_response_before_body"));
-        assert!(
-            signals
-                .iter()
-                .any(|s| s.starts_with("followup_status_shift:"))
-        );
-
-        let ordinary_rejection = ExpectContinueResult {
-            early_response: Some("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()),
-            post_body_responses: attack.post_body_responses.clone(),
-            body_sent: true,
-            ..Default::default()
-        };
-        let same_control = ExpectContinueResult {
-            early_response: ordinary_rejection.early_response.clone(),
-            ..control
-        };
-        assert!(zero_cl_signals(&baseline, &same_control, &ordinary_rejection).is_empty());
-    }
-
-    #[test]
-    fn zero_cl_ignores_malformed_post_body_response() {
-        let baseline = observe_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
-        let control = ExpectContinueResult {
-            post_body_responses: vec![
-                "HTTP/1.1 200 OK\r\n\r\nsetup".to_string(),
-                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_string(),
-            ],
-            body_sent: true,
-            ..Default::default()
-        };
-        let attack = ExpectContinueResult {
-            early_response: Some("HTTP/1.1 404 Not Found\r\n\r\n".to_string()),
-            post_body_responses: vec!["not an HTTP response\r\n\r\nlarge body".to_string()],
-            body_sent: true,
-            ..Default::default()
-        };
-        assert!(zero_cl_signals(&baseline, &control, &attack).is_empty());
     }
 }

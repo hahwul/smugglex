@@ -1,4 +1,4 @@
-# Regression bench: runs the default smugglex checks against 23 local targets
+# Regression bench: runs the default smugglex checks against 26 local targets
 # and asserts three things per target: which check types are reported, which must
 # not be, and how many connections the scan may open.
 #
@@ -21,7 +21,8 @@ require "./support"
 # ------------------------------- tuning knobs --------------------------------
 
 # Request budgets: the most connections one scan may open. smugglex sends one
-# request per connection, so this is also the request count. `cl-0` sends two.
+# request per connection, so this is also the request count. `cl-0` and `0-cl`
+# send two.
 MAX_CONNS_CLEAN     = 110 # nothing to find, or a ban the scan has to notice
 MAX_CONNS_CHAIN     =  70 # a finding, which spares the later checks most probes
 MAX_CONNS_STALL     =  40 # a WAF that stalls on a header, learned once per scan
@@ -30,6 +31,8 @@ MAX_CONNS_PARSE     =  25 # `parser-discrepancy` alone, nothing to find
 MAX_CONNS_SPLIT     =  35 # `parser-discrepancy` alone, a finding it has to confirm
 MAX_CONNS_CL0       =  10 # `cl-0` alone with a finding
 MAX_CONNS_CL0_CLEAN =   5 # `cl-0` alone: the baseline and one connection per case
+MAX_CONNS_ZERO_CL   =  12 # `0-cl` alone with a finding
+MAX_CONNS_0CL_CLEAN =   6 # `0-cl` alone: the baseline and one connection per case
 
 # smugglex `--timeout`. The mocks answer 408/504 after 2 s, just below it.
 SCAN_TIMEOUT = 3
@@ -550,8 +553,25 @@ class BodilessChain < Chain
   end
 end
 
-# A single server with the same mistake. It has no upstream connection to share,
-# so only the client's own connection is out of step.
+# 0.CL: only the back-end knows `Content-Length : N`. It answers before it reads
+# the body, which then comes out of the next request.
+class EarlyChain < Chain
+  def initialize
+    super(front: :strict, back: :strict)
+  end
+
+  private def back_end(socket : TCPSocket)
+    reader = Lab::Reader.new(socket, socket)
+    loop do
+      head = Lab.latin1(reader.head)
+      reply(socket, *application(head))
+      reader.take(Lab.content_length(head.gsub(" :", ":")) || 0)
+    end
+  end
+end
+
+# A single server that ignores bodies like the back-end of `BodilessChain`. It has
+# no upstream connection to share, so only the client's own is out of step.
 class BodilessOrigin < Origin
   private def take_body(reader : Lab::Reader, head : String)
   end
@@ -700,6 +720,9 @@ def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
       notes: ["technique_rejected:space-before-colon=400"]),
     Target.new("header_lenient", HeaderHop.new("app", :visible), MAX_CONNS_PARSE, only: "parser-discrepancy"),
     Target.new("cl0_clean", Origin.new, MAX_CONNS_CL0_CLEAN, only: "cl-0"),
+    Target.new("zerocl_clean", Origin.new, MAX_CONNS_0CL_CLEAN, only: "0-cl",
+      notes: ["zero_cl_no_early_response:get"]),
+    Target.new("zerocl_cl0", BodilessChain.new, MAX_CONNS_0CL_CLEAN, only: "0-cl"),
     # --- vulnerable ---
     Target.new("h2c_tunnel", H2cFront.new, MAX_CONNS_CLEAN, expected: ["h2c"],
       forbidden: ["cl-te", "te-cl", "te-te", "cl-edge"]),
@@ -726,6 +749,8 @@ def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
       signals: ["cl0_parsed_by_back_end"]),
     Target.new("cl0_single", BodilessOrigin.new, MAX_CONNS_CL0, expected: ["cl-0"], only: "cl-0",
       signals: ["cl0_parsed_by_front_end"]),
+    Target.new("zerocl_chain", EarlyChain.new, MAX_CONNS_ZERO_CL, expected: ["0-cl"], only: "0-cl",
+      signals: ["early_response_before_body"]),
   ]
 end
 
