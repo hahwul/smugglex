@@ -198,9 +198,9 @@ pub option_name: Option<String>,
   - Use the existing `is_machine()` / `set_machine(true)` helpers (or `cli.effective_format().is_json()`).
   - All human logs must go to stderr or be suppressed.
 - **Exit codes are part of the contract**:
-  - `0` = no vulnerabilities found across all targets
+  - `0` = scans completed, no vulnerabilities found across all targets
   - `1` = at least one vulnerability found (use for agent branching / CI)
-  - `2` = usage or input error
+  - `2` = no vulnerabilities found, but a usage, input, scan or write error, or a target that blocked its scan
 - For batch scans (multiple URLs or stdin), collect results first and emit a single top-level JSON document (either a bare array or an envelope with `results` + `summary`).
 - The `ScanResults` / `CheckResult` models already contain rich `detection_signals`, `confidence`, `diagnostics`, and raw `payload` — ideal for LLMs to reason about findings.
 

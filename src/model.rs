@@ -1,3 +1,4 @@
+use crate::scanner::BLOCKED;
 use serde::{Deserialize, Serialize};
 
 /// Confidence level for a vulnerability detection
@@ -84,6 +85,14 @@ impl CheckResult {
             ..Self::failed(check_type, "")
         }
     }
+}
+
+/// Whether the target blocked the scan that produced `checks`, which leaves it
+/// incomplete.
+pub fn stopped_by_block(checks: &[CheckResult]) -> bool {
+    checks
+        .iter()
+        .any(|check| check.diagnostics.iter().any(|note| note == BLOCKED))
 }
 
 /// Fingerprint information for JSON output

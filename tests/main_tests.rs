@@ -827,6 +827,7 @@ async fn test_ban_stops_the_scan_visibly() {
     let args = ["--json", "-t", "5", "-c"];
     let checks = "cl-te,te-cl,te-te,h2c,h2,cl-edge,parser-discrepancy,cl-0,0-cl";
     let output = run_smugglex(&[&args[..], &[checks, &url]].concat()).await;
+    assert_eq!(output.status.code(), Some(2), "not a clean scan");
     let report = json_report(&output);
     let results = report["results"][0]["checks"].as_array().unwrap();
 
@@ -866,6 +867,7 @@ async fn test_ban_stops_the_scan_visibly() {
     // Human output must not end like a clean scan either, not even a quiet one.
     let chain = MockChain::start(config).await;
     let output = run_smugglex(&["-t", "5", "-q", &url_of(&chain)]).await;
+    assert_eq!(output.status.code(), Some(2));
     let stdout = String::from_utf8_lossy(&output.stdout);
     for warning in ["blocks or rate limits the scan", "the scan is incomplete"] {
         assert!(stdout.contains(warning), "{stdout}");
@@ -883,9 +885,12 @@ async fn test_finding_survives_a_later_ban() {
         ..ChainConfig::default()
     })
     .await;
-    let checks = scan_chain(&chain, &["--thorough"]).await;
-    assert_eq!(find_check(&checks, "cl-te")["vulnerable"], true);
-    let te_te = find_check(&checks, "te-te");
+    let output = run_smugglex(&["--json", "-t", "5", "--thorough", &url_of(&chain)]).await;
+    assert_eq!(output.status.code(), Some(1), "the finding takes priority");
+    let report = json_report(&output);
+    let checks = report["results"][0]["checks"].as_array().unwrap();
+    assert_eq!(find_check(checks, "cl-te")["vulnerable"], true);
+    let te_te = find_check(checks, "te-te");
     assert_eq!(te_te["vulnerable"], false);
     assert!(
         te_te["diagnostics"]
@@ -896,7 +901,7 @@ async fn test_finding_survives_a_later_ban() {
     );
     for name in ["h2c", "h2", "cl-edge"] {
         assert_eq!(
-            find_check(&checks, name)["diagnostics"][0],
+            find_check(checks, name)["diagnostics"][0],
             "skipped:blocked_or_rate_limited"
         );
     }
@@ -929,6 +934,22 @@ async fn start_banning_server(
     (url, seen)
 }
 
+/// One blocked target is enough to make a batch without findings incomplete.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_blocked_target_in_a_batch_sets_the_exit_code() {
+    let (clean, _) = start_banning_server(usize::MAX).await;
+    let (blocked, _) = start_banning_server(1).await;
+    let args = ["--json", "-t", "2", "-c", "0-cl"];
+    for (targets, code) in [(vec![&clean], 0), (vec![&clean, &blocked], 2)] {
+        let targets: Vec<&str> = targets.into_iter().map(String::as_str).collect();
+        let output = run_smugglex(&[&args[..], &targets].concat()).await;
+        assert_eq!(output.status.code(), Some(code), "{targets:?}");
+        let report = json_report(&output);
+        assert_eq!(report["results"].as_array().unwrap().len(), targets.len());
+        assert_eq!(report["summary"]["vulnerable_targets"], 0);
+    }
+}
+
 /// A ban that starts during one of the opt-in checks has to spare the target the
 /// checks behind it.
 #[tokio::test(flavor = "multi_thread")]
@@ -943,6 +964,7 @@ async fn test_ban_during_an_opt_in_check_stops_the_later_ones() {
         let (url, seen) = start_banning_server(allowed).await;
         let list = selected.join(",");
         let output = run_smugglex(&["--json", "-t", "2", "-c", &list, &url]).await;
+        assert_eq!(output.status.code(), Some(2), "{list}");
         let report = json_report(&output);
         let checks = report["results"][0]["checks"].as_array().unwrap();
         assert_eq!(checks.len(), selected.len(), "{checks:?}");

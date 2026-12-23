@@ -17,7 +17,7 @@ use smugglex::exploit::{
 use smugglex::fingerprint::{fingerprint_target_with_authority, suggest_checks};
 use smugglex::h2c::{H2cRequest, run_h2c_check};
 use smugglex::http;
-use smugglex::model::{CheckResult, FingerprintInfo, ScanResults};
+use smugglex::model::{CheckResult, FingerprintInfo, ScanResults, stopped_by_block};
 use smugglex::mutator::{Mutator, MutatorConfig};
 use smugglex::output::{
     build_batch_results, log_scan_results, print_batch_json, save_batch_to_file,
@@ -162,7 +162,8 @@ struct ExploitParams<'a> {
 }
 
 /// Outcome of scanning a single target. Used to collect results for batch JSON output
-/// and to determine the final exit code (0 = clean, 1 = vulnerable found).
+/// and to determine the final exit code (0 = clean, 1 = vulnerable found,
+/// 2 = error or incomplete scan).
 #[derive(Debug)]
 enum ScanOutcome {
     Success {
@@ -188,13 +189,16 @@ impl ScanOutcome {
 }
 
 /// Whether an outcome should drive a non-zero (failure) exit code: a hard
-/// `Failure` (URL/host error, worker panic) or a `Success` whose `ScanResults`
+/// `Failure` (URL/host error, worker panic), a `Success` whose `ScanResults`
 /// carries an `error` (e.g. an unreachable target where every check failed to
-/// connect). Both let a scripted batch tell "down/errored" from "clean".
+/// connect), or a scan that the target blocked. All let a scripted batch tell
+/// "down/errored/not fully tested" from "clean".
 fn outcome_is_failure(o: &ScanOutcome) -> bool {
     match o {
         ScanOutcome::Failure { .. } => true,
-        ScanOutcome::Success { scan_results, .. } => scan_results.error.is_some(),
+        ScanOutcome::Success { scan_results, .. } => {
+            scan_results.error.is_some() || stopped_by_block(&scan_results.checks)
+        }
     }
 }
 
@@ -1810,6 +1814,15 @@ mod tests {
         assert!(!outcome_is_failure(&ScanOutcome::Success {
             scan_results: scan_results_with_error(None),
             found_vulnerability: true,
+        }));
+        // Blocked before all checks were done → not clean either.
+        let mut blocked = scan_results_with_error(None);
+        let mut check = CheckResult::skipped("cl-te", BLOCKED);
+        check.diagnostics = vec![BLOCKED.to_string()];
+        blocked.checks.push(check);
+        assert!(outcome_is_failure(&ScanOutcome::Success {
+            scan_results: blocked,
+            found_vulnerability: false,
         }));
     }
 
