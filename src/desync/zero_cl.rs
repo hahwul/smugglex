@@ -47,19 +47,19 @@ struct ZeroClCase {
 /// What came back for a setup request whose body was held back.
 #[derive(Debug)]
 enum SetupReply {
-    /// An answer, or the end of the connection. The follow-up was sent.
+    /// An answer, or the end of the connection.
     Early(Exchange),
-    /// Nothing, until the body was sent.
-    AfterBody,
+    /// Nothing, until the body and the follow-up were sent. Either the server
+    /// waited for the body, or its early answer came late.
+    Late(Exchange),
     /// Nothing at all.
     Unanswered,
 }
 
 /// Run the opt-in 0.CL check.
 ///
-/// A clean target costs a baseline request, one setup request for each case and a
-/// follow-up for each one that is answered early. Controls and repetitions are
-/// only sent for a candidate.
+/// A clean target costs a baseline request and one setup/follow-up pair for each
+/// case. Controls and repetitions are only sent for a candidate.
 pub async fn run_zero_cl_check(params: ConnectionDesyncParams<'_>) -> Result<CheckResult> {
     params.pb.set_message(format!(
         "[{}/{}] checking 0-cl",
@@ -145,11 +145,9 @@ impl Probe<'_> {
     async fn test_zero_cl(&self, case: &ZeroClCase) -> Outcome {
         let note = |what: &str| format!("{what}:{}", case.name);
         let early_wait = (self.baseline_duration * 3).max(EARLY_WAIT);
-        let first = match self.withhold_body(&case.attack, early_wait).await {
-            Ok(SetupReply::Early(first)) => first,
-            Ok(SetupReply::AfterBody) => {
-                return Outcome::Clean(Some(note("zero_cl_no_early_response")));
-            }
+        let (first, early) = match self.withhold_body(&case.attack, early_wait).await {
+            Ok(SetupReply::Early(first)) => (first, true),
+            Ok(SetupReply::Late(first)) => (first, false),
             Ok(SetupReply::Unanswered) => {
                 let diagnostic = note("zero_cl_setup_unanswered");
                 return self.explained_by_target(diagnostic).await;
@@ -161,7 +159,9 @@ impl Probe<'_> {
         };
         let shifted = match &first.followup {
             Some(answer) if self.is_ordinary(answer) => {
-                return if first.reused {
+                return if !early {
+                    Outcome::Clean(Some(note("zero_cl_no_early_response")))
+                } else if first.reused {
                     Outcome::Clean(None)
                 } else {
                     Outcome::NotReused(note("zero_cl_connection_not_reused"))
@@ -179,7 +179,8 @@ impl Probe<'_> {
                 Step::Control => (&case.control, &self.baseline, "zero_cl_control_differs"),
                 Step::Attack => (&case.attack, &shifted, "zero_cl_not_reproduced"),
             };
-            // Both are answered without a body, so there is no need to hurry.
+            // Both have to be answered without a body. A slow route gets all the
+            // time there is to show that it does not wait for one.
             let limit = Duration::from_secs(self.params.timeout);
             let exchange = match self.withhold_body(setup, limit).await {
                 Ok(SetupReply::Early(exchange)) => Some(exchange),
@@ -219,42 +220,53 @@ impl Probe<'_> {
     }
 
     /// Send a setup request without its body and wait up to `limit` for an
-    /// answer. If there is one, a shared connection to the back-end may be waiting
-    /// for a body by now, and the next request on it should be ours: the follow-up
-    /// is sent at once, if need be on another connection.
+    /// answer, then send the body and the follow-up in one go. A shared connection
+    /// to the back-end may be waiting for a body as soon as the setup request is
+    /// answered, and the next request on it should be ours. That is why the
+    /// follow-up is there before a late answer is, and why it goes out on another
+    /// connection if this one ends.
     async fn withhold_body(&self, setup: &str, limit: Duration) -> Result<SetupReply> {
         self.pause().await;
         let started = Instant::now();
         let limit = limit.min(Duration::from_secs(self.params.timeout));
         let mut connection = self.connect().await?;
-        let early = match connection.ask_within(setup, limit).await {
-            Reply::Answer(raw) => Some(observe_response(&raw)),
+        let rest = format!("{BODY}{}", self.followup);
+        let mut late = false;
+        let mut followup = None;
+        let setup = match connection.ask_within(setup, limit).await {
+            Reply::Answer(raw) => {
+                followup = answer(connection.ask(&rest).await);
+                Some(observe_response(&raw))
+            }
             Reply::Closed => None,
-            // The server wants the body first, as it should. Give it that much
-            // instead of leaving an unfinished request behind.
             Reply::Silent => {
-                let reply = connection.ask_within(BODY, self.surplus_wait()).await;
-                return Ok(match reply {
-                    Reply::Answer(_) => SetupReply::AfterBody,
-                    Reply::Closed | Reply::Silent => SetupReply::Unanswered,
-                });
+                late = true;
+                match connection.ask_within(&rest, self.surplus_wait()).await {
+                    Reply::Answer(raw) => {
+                        let limit = Duration::from_secs(self.params.timeout);
+                        followup = answer(connection.read_surplus(limit).await);
+                        Some(observe_response(&raw))
+                    }
+                    Reply::Closed | Reply::Silent => return Ok(SetupReply::Unanswered),
+                }
             }
         };
-        let mut followup = None;
-        if early.is_some() {
-            followup = answer(connection.ask(&format!("{BODY}{}", self.followup)).await);
-        }
         let reused = followup.is_some();
         if !reused {
             drop(connection);
             followup = self.followup_alone().await;
         }
-        Ok(SetupReply::Early(Exchange {
-            setup: early,
+        let exchange = Exchange {
+            setup,
             followup,
             reused,
             duration: started.elapsed(),
-        }))
+        };
+        Ok(if late {
+            SetupReply::Late(exchange)
+        } else {
+            SetupReply::Early(exchange)
+        })
     }
 }
 
