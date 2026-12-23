@@ -61,8 +61,15 @@ test_all:
 
 # End-to-end validation against local mock smuggling backends.
 [group('test')]
-lab:
+lab *names:
     # Runs smugglex against local mock backends simulating canonical FP/TP
-    # smuggling scenarios. Requires a release build (auto-built if missing).
-    cargo build --release
-    crystal run lab/validate.cr
+    # smuggling scenarios. Tests SMUGGLEX=/path/to/binary if set, else a fresh
+    # release build.
+    [ -n "${SMUGGLEX:-}" ] || cargo build --release
+    crystal run lab/validate.cr -- {{names}}
+
+# Regression bench: verdict, check label and request count per local target.
+[group('test')]
+lab-bench *names:
+    [ -n "${SMUGGLEX:-}" ] || cargo build --release
+    crystal run lab/bench.cr -- {{names}}

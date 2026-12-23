@@ -16,9 +16,10 @@ use crate::error::{Result, SmugglexError};
 use crate::http::send_request_bytes;
 use crate::model::{CheckResult, Confidence};
 use crate::payloads::{
-    get_cl_edge_case_payloads, get_cl_te_payloads, get_te_cl_payloads, get_te_te_payloads,
+    ProbeDirection, get_cl_edge_case_payloads, get_cl_te_payloads, get_te_cl_payloads,
+    get_te_te_payloads,
 };
-use crate::scanner::{build_control_request, response_body_length};
+use crate::scanner::{build_control_request, response_body_length, strands_bytes};
 use crate::utils::parse_status_code;
 
 /// Keep the opt-in parser audit bounded even when the caller does not pass
@@ -42,6 +43,9 @@ pub struct ParserDiscrepancyParams<'a> {
     pub timeout: u64,
     pub verbose: bool,
     pub max_payloads: Option<usize>,
+    /// Desync direction the target is already known to be vulnerable in. Probes
+    /// that would strand bytes on its back-end connection are left out.
+    pub confirmed_direction: Option<ProbeDirection>,
     pub baseline_count: usize,
     pub delay: u64,
     pub current_check: usize,
@@ -84,11 +88,12 @@ fn build_cases(
     custom_headers: &[String],
     cookies: &[String],
     max_payloads: Option<usize>,
+    confirmed_direction: Option<ProbeDirection>,
 ) -> Vec<ParserCase> {
     let limit = max_payloads.unwrap_or(DEFAULT_CASE_LIMIT);
     // The TE families already return raw bytes; cl-edge is pure ASCII, so convert
     // it to bytes for a uniform corpus.
-    let families: [(&str, Vec<Vec<u8>>); 4] = [
+    let mut families: [(&str, Vec<Vec<u8>>); 4] = [
         (
             "cl-te",
             get_cl_te_payloads(path, host, method, custom_headers, cookies),
@@ -109,6 +114,11 @@ fn build_cases(
                 .collect(),
         ),
     ];
+    if let Some(direction) = confirmed_direction {
+        for (_, payloads) in &mut families {
+            payloads.retain(|payload| !strands_bytes(payload, direction));
+        }
+    }
     let mut cases = Vec::new();
     let add_case = |cases: &mut Vec<ParserCase>, family: &str, index: usize, probe: Vec<u8>| {
         cases.push(ParserCase {
@@ -303,6 +313,7 @@ pub async fn run_parser_discrepancy_check_with_authority(
         params.custom_headers,
         params.cookies,
         params.max_payloads,
+        params.confirmed_direction,
     );
     if cases.is_empty() {
         return Err(SmugglexError::InvalidInput(
@@ -482,7 +493,7 @@ mod tests {
 
     #[test]
     fn parser_case_has_a_framing_stripped_control() {
-        let cases = build_cases("/", "example.test", "POST", &[], &[], Some(1));
+        let cases = build_cases("/", "example.test", "POST", &[], &[], Some(1), None);
         assert_eq!(cases.len(), 1);
         assert!(!cases[0].probe.is_empty());
         assert!(cases[0].control.contains("Content-Length:"));
@@ -495,8 +506,34 @@ mod tests {
     }
 
     #[test]
+    fn residue_probes_are_left_out_on_request() {
+        let limit = Some(usize::MAX);
+        let all = build_cases("/", "example.test", "POST", &[], &[], limit, None);
+        let safe = build_cases(
+            "/",
+            "example.test",
+            "POST",
+            &[],
+            &[],
+            limit,
+            Some(ProbeDirection::ClTe),
+        );
+        assert!(
+            all.iter()
+                .any(|case| strands_bytes(&case.probe, ProbeDirection::ClTe))
+        );
+        assert!(
+            !safe
+                .iter()
+                .any(|case| strands_bytes(&case.probe, ProbeDirection::ClTe))
+        );
+        assert!(!safe.iter().any(|case| case.name.starts_with("te-cl")));
+        assert!(safe.iter().any(|case| case.name.starts_with("cl-te")));
+    }
+
+    #[test]
     fn default_corpus_covers_each_framing_family() {
-        let cases = build_cases("/", "example.test", "POST", &[], &[], None);
+        let cases = build_cases("/", "example.test", "POST", &[], &[], None, None);
         assert_eq!(cases.len(), DEFAULT_CASE_LIMIT);
         assert_eq!(cases[0].name, "cl-te[0]");
         assert_eq!(cases[1].name, "te-cl[0]");

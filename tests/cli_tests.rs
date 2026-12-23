@@ -661,3 +661,11 @@ fn test_raw_request_proto_override() {
     ]);
     assert_eq!(cli.raw_request_proto, "http");
 }
+
+#[test]
+fn test_thorough_is_opt_in() {
+    let cli = Cli::parse_from(["smugglex", "http://example.com"]);
+    assert!(!cli.thorough);
+    let cli = Cli::parse_from(["smugglex", "http://example.com", "--thorough"]);
+    assert!(cli.thorough);
+}

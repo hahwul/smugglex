@@ -1,0 +1,552 @@
+# Regression bench: runs the default smugglex checks against 13 local targets
+# and asserts three things per target: which check types are reported, which must
+# not be, and how many connections the scan may open.
+#
+# Unlike validate.cr, whose handlers script a response per request, most targets
+# here are real servers: they parse and frame every request themselves, and the
+# vulnerable ones are two-tier chains sharing one pooled upstream connection.
+#
+# Run from the repository root:
+#     crystal run lab/bench.cr                      # every target
+#     crystal run lab/bench.cr -- plain clte        # only these
+#     SMUGGLEX=/path/to/smugglex crystal run lab/bench.cr
+#
+# Exit status: 0 all targets as expected, 1 at least one FAIL, 2 at least one
+# ERROR (a target could not be measured, so the run proves nothing about it).
+
+require "openssl"
+require "file_utils"
+require "./support"
+
+# ------------------------------- tuning knobs --------------------------------
+
+# Request budgets: the most connections one scan may open. smugglex sends one
+# request per connection, so this is also the request count.
+MAX_CONNS_CLEAN = 180 # nothing to find, or a WAF that should end the scan early
+MAX_CONNS_CHAIN = 160 # a clean scan plus confirming and cross-checking findings
+MAX_CONNS_H2    =  20 # the h2-downgrade check alone
+
+# smugglex `--timeout`. The mocks answer 408/504 after 2 s, just below it.
+SCAN_TIMEOUT = 3
+
+# Hard cap per target, and for the whole bench should the harness itself hang.
+TARGET_CAP = 90.seconds
+BENCH_CAP  = 120.seconds
+
+UPSTREAM_LIMIT = 2.seconds # chain front-end waiting for its back-end -> 504
+BODY_LIMIT     = 2.seconds # server waiting for a request body -> 408
+
+# ----------------------------------- mocks -----------------------------------
+
+# What a target observed. Owned by one mock, never shared.
+class Stats
+  property connections = 0
+  property body_bytes = 0_i64
+  getter requests = Set(String).new
+
+  # Notes one request per connection (per stream for HTTP/2), as far as it had
+  # arrived when its head was complete. `requests` keeps the distinct ones.
+  def record(request : String)
+    requests << request
+  end
+end
+
+abstract class Mock
+  getter stats = Stats.new
+  getter port = 0
+
+  # Binds an ephemeral port and serves it in the background until the process
+  # exits.
+  def start : Nil
+    @port = listen do |socket|
+      stats.connections += 1
+      serve(socket)
+    end
+  end
+
+  # Handles one connection. Returning ends it.
+  private abstract def serve(socket : TCPSocket)
+
+  private def listen(&handler : TCPSocket ->) : Int32
+    server = TCPServer.new(Lab::HOST, 0)
+    spawn do
+      while socket = server.accept?
+        attend(socket, handler)
+      end
+    end
+    server.local_address.port
+  end
+
+  private def attend(socket : TCPSocket, handler : TCPSocket ->)
+    spawn do
+      begin
+        handler.call(socket)
+      rescue Lab::MalformedChunk
+        # A server drops the connection when it cannot parse the body.
+      end
+      Lab.hang_up(socket)
+    rescue IO::Error | OpenSSL::SSL::Error
+      # The peer left.
+    ensure
+      Lab.release(socket)
+    end
+  end
+
+  private def reply(socket : TCPSocket, status : String, body : String)
+    stats.body_bytes += body.bytesize
+    socket.write(Lab.http_response(body, status, "keep-alive"))
+    socket.flush
+  end
+
+  private def closes?(head : String) : Bool
+    head.includes?("onnection: close")
+  end
+end
+
+PAGE = "x" * 1000
+
+# What the application behind every HTTP/1.1 target answers.
+def application(head : String, page : String = PAGE) : {String, String}
+  case Lab.request_method(head)
+  when "GET", "POST" then {"200 OK", page}
+  else                    {"405 Method Not Allowed", "no"}
+  end
+end
+
+# One origin server. It frames requests by a single rule, so there is no second
+# hop to disagree with and nothing to smuggle.
+class Origin < Mock
+  def initialize(@rule : Lab::ChunkedRule = :strict, @page : String = PAGE, @delay : Time::Span = 0.seconds)
+  end
+
+  private def serve(socket : TCPSocket)
+    reader = Lab::Reader.new(socket, socket)
+    first = true
+    loop do
+      head = Lab.latin1(reader.until("\r\n\r\n"))
+      stats.record(head + Lab.latin1(reader.buffer)) if first
+      first = false
+      sleep @delay if @delay.positive?
+      return if intercept(socket, reader, head)
+      begin
+        reader.within(BODY_LIMIT) { reader.take_body(head, @rule) }
+      rescue IO::TimeoutError
+        return reply(socket, "408 Request Timeout", "t")
+      end
+      reply(socket, *application(head, @page))
+      return if closes?(head)
+    end
+  end
+
+  # Hook for a middlebox in front of the server. Returns true when it dealt with
+  # the request, which also ends the connection.
+  private def intercept(socket : TCPSocket, reader : Lab::Reader, head : String) : Bool
+    false
+  end
+
+  # Both framing headers in one request: what a WAF looks for.
+  private def ambiguous?(head : String) : Bool
+    head = head.downcase
+    head.includes?("ransfer") && head.includes?("ontent-")
+  end
+end
+
+# Blocks the client for good after a number of ambiguous requests.
+class BanningWaf < Origin
+  AMBIGUOUS_LIMIT = 60
+  @ambiguous = 0
+
+  private def intercept(socket, reader, head) : Bool
+    @ambiguous += 1 if ambiguous?(head)
+    return false if @ambiguous <= AMBIGUOUS_LIMIT
+    reply(socket, "403 Forbidden", "blocked")
+    true
+  end
+end
+
+# Leaves every request that carries both framing headers without an answer.
+class TarpitWaf < Origin
+  private def intercept(socket, reader, head) : Bool
+    return false unless ambiguous?(head) && head.downcase.includes?("hunked")
+    reader.stall
+    true
+  end
+end
+
+# Accepts the cleartext HTTP/2 upgrade.
+class H2cOrigin < Origin
+  private def intercept(socket, reader, head) : Bool
+    return false unless head.matches?(/^upgrade:[ \t]*h2c/im)
+    socket << "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+    socket.flush
+    true
+  end
+end
+
+# A proxy and a back-end that share one persistent upstream connection. Where
+# their framing rules differ, bytes of one request end up in the next.
+class Chain < Mock
+  @upstream : TCPSocket?
+  @replies : Lab::Reader?
+  @back_port = 0
+
+  def initialize(@front : Lab::ChunkedRule, @back : Lab::ChunkedRule, @back_limit : Time::Span = Lab::IDLE_LIMIT)
+    @lock = Mutex.new
+  end
+
+  def start : Nil
+    @back_port = listen { |socket| back_end(socket) }
+    super
+  end
+
+  private def serve(socket : TCPSocket)
+    reader = Lab::Reader.new(socket, socket)
+    first = true
+    loop do
+      head = Lab.latin1(raw_head = reader.until("\r\n\r\n"))
+      stats.record(head + Lab.latin1(reader.buffer)) if first
+      first = false
+      begin
+        body = reader.within(BODY_LIMIT) { reader.take_body(head, @front) }
+      rescue IO::TimeoutError
+        return reply(socket, "408 Request Timeout", "t")
+      end
+      status, page = forward(without_close(raw_head) + body)
+      reply(socket, status, page)
+      return if closes?(head)
+    end
+  end
+
+  # `Connection` is hop-by-hop: forwarding `close` would end the pooled
+  # connection. Works on bytes to keep the obfuscated headers intact.
+  private def without_close(head : Bytes) : Bytes
+    line = "Connection: close\r\n".to_slice
+    (0..head.size - line.size).each do |index|
+      return head[0, index] + (head + (index + line.size)) if head[index, line.size] == line
+    end
+    head
+  end
+
+  private def forward(request : Bytes) : {String, String}
+    @lock.synchronize do
+      2.times do # a pooled connection may have died since its last use
+        begin
+          upstream, replies = connect
+          return replies.within(UPSTREAM_LIMIT) do
+            upstream.write(request)
+            upstream.flush
+            head = Lab.latin1(replies.until("\r\n\r\n"))
+            page = String.new(replies.take(Lab.content_length(head) || 0))
+            {head.lines.first.partition(' ').last, page}
+          end
+        rescue IO::TimeoutError
+          disconnect
+          return {"504 Gateway Timeout", "upstream"}
+        rescue IO::Error
+          disconnect
+        end
+      end
+      {"502 Bad Gateway", "bad"}
+    end
+  end
+
+  private def connect : {TCPSocket, Lab::Reader}
+    if (upstream = @upstream) && (replies = @replies)
+      return {upstream, replies}
+    end
+    upstream = begin
+      TCPSocket.new(Lab::HOST, @back_port, connect_timeout: UPSTREAM_LIMIT)
+    rescue ex : Socket::Error
+      Lab::PortWatch.report_failure(ex) # a 502 caused by the machine, not the chain
+      raise ex
+    end
+    # Surplus responses stay in this reader and answer the next request.
+    replies = Lab::Reader.new(upstream, upstream)
+    @upstream, @replies = upstream, replies
+    {upstream, replies}
+  end
+
+  private def disconnect
+    @upstream.try { |socket| Lab.release(socket) }
+    @upstream = @replies = nil
+  end
+
+  private def back_end(socket : TCPSocket)
+    reader = Lab::Reader.new(socket, socket)
+    loop do
+      head = Lab.latin1(reader.until("\r\n\r\n"))
+      begin
+        reader.within(@back_limit) { reader.take_body(head, @back) }
+      rescue IO::TimeoutError
+        socket.write(Lab.http_response("bad", "400 Bad Request", "close"))
+        return
+      end
+      status, page = application(head)
+      socket.write(Lab.http_response(page, status, "keep-alive"))
+      socket.flush
+    end
+  end
+end
+
+# TLS HTTP/2 front-end that rewrites requests for an HTTP/1.1 back-end and keeps
+# the declared body length. A stream that ends before its declared body leaves
+# the back-end waiting; a request that delivers its body is answered at once.
+class H2Downgrade < Mock
+  PREFACE_SIZE =   24
+  DATA         = 0_u8
+  HEADERS      = 1_u8
+  SETTINGS     = 4_u8
+  END_STREAM   = 1_u8
+  END_HEADERS  = 4_u8
+
+  STATUS_200 = Bytes[0x88]                         # indexed `:status 200`
+  STATUS_504 = Bytes[0x48, 0x03, 0x35, 0x30, 0x34] # literal `:status 504`
+
+  # `gateway_limit`: when the front-end gives up with a 504, or nil for never.
+  def initialize(@tls : OpenSSL::SSL::Context::Server, @gateway_limit : Time::Span?)
+  end
+
+  private def serve(socket : TCPSocket)
+    socket.read_timeout = Lab::IDLE_LIMIT
+    stream = OpenSSL::SSL::Socket::Server.new(socket, @tls, sync_close: false)
+    reader = Lab::Reader.new(stream, socket)
+    reader.take(PREFACE_SIZE)
+    send_frame(stream, SETTINGS, 0_u8, 0_u32, Bytes.empty)
+    fields, body = Bytes.empty, Bytes.empty
+    loop do
+      header = reader.take(9)
+      size = header[0].to_i32 << 16 | header[1].to_i32 << 8 | header[2]
+      type, flags = header[3], header[4]
+      id = IO::ByteFormat::BigEndian.decode(UInt32, header[5, 4])
+      payload = reader.take(size)
+      case type
+      when HEADERS then fields, body = payload, Bytes.empty
+      when DATA    then body += payload
+      else              next
+      end
+      next if flags & END_STREAM == 0
+      stats.record(Lab.latin1(fields + body))
+      if body_missing?(fields, body)
+        limit = @gateway_limit
+        return reader.stall if limit.nil?
+        sleep limit
+        send_frame(stream, HEADERS, END_STREAM | END_HEADERS, id, STATUS_504)
+      else
+        send_frame(stream, HEADERS, END_STREAM | END_HEADERS, id, STATUS_200)
+      end
+    end
+  end
+
+  private def body_missing?(fields : Bytes, body : Bytes) : Bool
+    if Lab.latin1(fields).includes?("transfer-encoding")
+      begin
+        Lab::Reader.new(IO::Memory.new(body)).take_chunked
+        false
+      rescue IO::EOFError
+        true
+      end
+    else
+      declared_length(fields) > body.size
+    end
+  end
+
+  # smugglex encodes content-length as a literal with static name index 28
+  # (0x5c), then the length of the value, then its digits.
+  private def declared_length(fields : Bytes) : Int32
+    fields.each_with_index do |byte, index|
+      next unless byte == 0x5c && index + 1 < fields.size
+      value = fields[index + 2, Math.min(fields[index + 1].to_i32, fields.size - index - 2)]
+      next if value.empty?
+      next unless value.all? { |digit| 0x30 <= digit <= 0x39 }
+      return String.new(value).to_i? || 0
+    end
+    0
+  end
+
+  private def send_frame(stream : IO, type : UInt8, flags : UInt8, id : UInt32, payload : Bytes)
+    size = payload.size
+    stream.write(Bytes[(size >> 16) & 0xff, (size >> 8) & 0xff, size & 0xff, type, flags])
+    stream.write_bytes(id, IO::ByteFormat::BigEndian)
+    stream.write(payload)
+    stream.flush
+  end
+end
+
+# Server context for the HTTP/2 targets. The self-signed certificate and its key
+# live in a private temporary directory just long enough to be loaded.
+def throwaway_tls : OpenSSL::SSL::Context::Server
+  dir = File.tempname("smugglex-bench")
+  Dir.mkdir(dir, 0o700)
+  begin
+    key, cert = File.join(dir, "key.pem"), File.join(dir, "cert.pem")
+    args = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+            "-keyout", key, "-out", cert]
+    openssl = Process.new("openssl", args)
+    finished = Channel(Process::Status).new(1)
+    spawn { finished.send(openssl.wait) }
+    select
+    when status = finished.receive
+      raise "openssl could not create a certificate" unless status.success?
+    when timeout(20.seconds)
+      openssl.terminate(graceful: false)
+      raise "openssl did not create a certificate in time"
+    end
+    context = OpenSSL::SSL::Context::Server.new
+    context.certificate_chain = cert
+    context.private_key = key
+    context.alpn_protocol = "h2"
+    context
+  ensure
+    FileUtils.rm_rf(dir)
+  end
+end
+
+# ---------------------------------- targets ----------------------------------
+
+# `expected`: check types that must be reported. `forbidden`: check types that
+# must not be; a target that expects nothing forbids everything. Any other
+# finding is shown but not judged, since one desync is often visible to several
+# checks. `known_gap`: why the target is allowed to miss its expectations; it is
+# then listed as GAP instead of FAIL.
+record Target,
+  name : String,
+  mock : Mock,
+  max_connections : Int32,
+  expected : Array(String) = [] of String,
+  forbidden : Array(String) = [] of String,
+  known_gap : String? = nil do
+  def h2? : Bool
+    mock.is_a?(H2Downgrade)
+  end
+
+  def scan_args : Array(String)
+    common = ["--json", "--timeout", SCAN_TIMEOUT.to_s]
+    if h2?
+      common + ["--insecure", "--checks", "h2-downgrade", "https://#{Lab::HOST}:#{mock.port}/"]
+    else
+      common + ["http://#{Lab::HOST}:#{mock.port}/"]
+    end
+  end
+
+  # Checks without which the scan did not do its job.
+  def required_checks : Array(String)
+    h2? ? ["h2-downgrade"] : ["cl-te", "te-cl"]
+  end
+end
+
+def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
+  [
+    # --- nothing to find ---
+    Target.new("plain", Origin.new, MAX_CONNS_CLEAN),
+    Target.new("plain_50ms", Origin.new(delay: 50.milliseconds), MAX_CONNS_CLEAN),
+    Target.new("plain_200kb", Origin.new(page: "y" * 200_000), MAX_CONNS_CLEAN),
+    Target.new("cl_only", Origin.new(rule: :never), MAX_CONNS_CLEAN),
+    Target.new("waf_ban", BanningWaf.new, MAX_CONNS_CLEAN),
+    Target.new("waf_tarpit", TarpitWaf.new, MAX_CONNS_CLEAN),
+    # --- vulnerable ---
+    Target.new("h2c_101", H2cOrigin.new, MAX_CONNS_CLEAN, expected: ["h2c"],
+      known_gap: "a 101 answer to `Upgrade: h2c` is not a signal yet"),
+    Target.new("clte", Chain.new(front: :never, back: :strict), MAX_CONNS_CHAIN,
+      expected: ["cl-te"], forbidden: ["te-cl"]),
+    Target.new("tecl", Chain.new(front: :strict, back: :never), MAX_CONNS_CHAIN,
+      expected: ["te-cl"], forbidden: ["cl-te"]),
+    Target.new("clte_obf", Chain.new(front: :strict, back: :space_before_colon), MAX_CONNS_CHAIN,
+      expected: ["cl-te"], forbidden: ["te-cl"]),
+    Target.new("clte_obf_fast",
+      Chain.new(front: :strict, back: :space_before_colon, back_limit: 0.5.seconds), MAX_CONNS_CHAIN,
+      expected: ["cl-te"], forbidden: ["te-cl"]),
+    Target.new("h2_hang", H2Downgrade.new(tls, gateway_limit: nil), MAX_CONNS_H2,
+      expected: ["h2-downgrade"]),
+    Target.new("h2_504", H2Downgrade.new(tls, gateway_limit: 2.seconds), MAX_CONNS_H2,
+      expected: ["h2-downgrade"]),
+  ]
+end
+
+# --------------------------------- reporting ---------------------------------
+
+enum Verdict
+  Pass
+  Gap
+  Fail
+  Error
+end
+
+record Result, target : Target, scan : Lab::Scan, connections : Int32, unique : Int32, body_bytes : Int64 do
+  # What disagrees with the expectations.
+  getter problems : Array(String) do
+    found = scan.vulnerable_types
+    list = (target.expected - found).map { |type| "missed #{type}" }
+    wrong = target.expected.empty? ? found : found & target.forbidden
+    list.concat(wrong.map { |type| "wrongly reported #{type}" })
+    if connections > target.max_connections
+      list << "#{connections} connections, limit #{target.max_connections}"
+    end
+    list
+  end
+
+  def verdict : Verdict
+    return Verdict::Error if scan.error
+    return Verdict::Pass if problems.empty?
+    target.known_gap ? Verdict::Gap : Verdict::Fail
+  end
+
+  def print : Nil
+    puts "%-14s %5d %5d %6d %9s %6.1f  %-7s %s" % [
+      target.name, connections, target.max_connections, unique, body_bytes.humanize_bytes(precision: 3),
+      scan.seconds, verdict.to_s.upcase, scan.error || problems.join("; "),
+    ]
+    note = target.known_gap
+    puts "    known gap: #{note}" if note && verdict.gap?
+    puts "    known gap is closed, drop `known_gap` from this target" if note && verdict.pass?
+    scan.checks.each do |check|
+      type = Lab.check_type(check)
+      if scan.vulnerable.includes?(check)
+        puts "    found #{type} (payload #{check["payload_index"]?}): #{Lab.strings(check, "detection_signals").join(", ")}"
+      end
+      diagnostics = Lab.strings(check, "diagnostics")
+      puts "    note  #{type}: #{diagnostics.join(", ")}" unless diagnostics.empty?
+    end
+  end
+end
+
+def measure(target : Target) : Result
+  stats = target.mock.stats
+  scan = Lab.scan(target.scan_args, TARGET_CAP, target.required_checks, -> { stats.connections > 0 })
+  Result.new(target, scan, stats.connections, stats.requests.size, stats.body_bytes)
+end
+
+def main : Int32
+  return 2 unless Lab.smugglex_ready?
+
+  selected = Lab.select_named(targets(throwaway_tls), ARGV, &.name)
+  unless Lab::PortWatch.start
+    STDERR.puts "ERROR: no local TCP port became available, try again later"
+    return 2
+  end
+
+  # Last resort: should the harness itself get stuck, do not hang the caller.
+  spawn do
+    sleep BENCH_CAP
+    STDERR.puts "ERROR: the bench did not finish within #{BENCH_CAP.total_seconds.to_i}s"
+    exit 2
+  end
+
+  puts "#{Lab.smugglex_path}\n#{selected.size} targets in parallel, at most #{TARGET_CAP.total_seconds.to_i}s each\n\n"
+  selected.each(&.mock.start)
+  started = Time.instant
+  finished = Channel(Result).new(selected.size)
+  selected.each { |target| spawn { finished.send(measure(target)) } }
+  results = selected.map { finished.receive }.sort_by! { |result| selected.index!(result.target) }
+
+  puts "%-14s %5s %5s %6s %9s %6s  %-7s %s" % %w[Target Conns Max Unique Body Secs Verdict Detail]
+  puts "-" * 100
+  results.each(&.print)
+
+  tally = results.map(&.verdict).tally
+  summary = Verdict.values.map { |verdict| "#{tally[verdict]? || 0} #{verdict.to_s.upcase}" }.join(", ")
+  puts "\n#{summary} in #{started.elapsed.total_seconds.round(1)}s"
+  return 2 if tally.has_key?(Verdict::Error)
+  tally.has_key?(Verdict::Fail) ? 1 : 0
+end
+
+exit(main)

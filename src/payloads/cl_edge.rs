@@ -4,6 +4,10 @@ use super::{format_cookies, format_custom_headers};
 ///
 /// These payloads target edge cases in how proxies and servers parse
 /// Content-Length values and handle CL/TE interactions.
+///
+/// No payload may declare more bytes than it sends: any single server that
+/// frames by Content-Length waits for the missing bytes, which looks exactly
+/// like a desync but says nothing about one.
 pub fn get_cl_edge_case_payloads(
     path: &str,
     host: &str,
@@ -65,8 +69,6 @@ pub fn get_cl_edge_case_payloads(
 
     // CL says 5 bytes but body is chunked encoded
     push("Content-Length: 5\r\n\r\n1\r\nA\r\n0\r\n\r\n");
-    // CL says 100 bytes but body is short chunked
-    push("Content-Length: 100\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
 
     // === CL header name variations ===
 
@@ -106,12 +108,8 @@ pub fn get_cl_edge_case_payloads(
 
     // TE first, CL second
     push("Transfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n0\r\n\r\nG");
-    // CL first, TE second (standard CL.TE order)
-    push("Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\n\r\n");
     // TE with CL=0 and body
     push("Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n1\r\nA\r\n0\r\n\r\n");
-    // Large CL with short chunked body
-    push("Content-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
 
     payloads
 }

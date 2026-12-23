@@ -11,9 +11,11 @@
 //!
 //! Detection is differential and timing-based, mirroring the HTTP/1.1 scanner:
 //! a well-formed baseline request answers promptly; the malformed attack makes
-//! the downgraded back-end wait for body bytes that never arrive, so the stream
-//! stalls until the timeout. A well-formed control request rules out a backend
-//! that is simply slow for this shape.
+//! the downgraded back-end wait for body bytes that never arrive. That shows up
+//! either as a stream that stays silent until our timeout, or as a front-end
+//! that gives up on the back-end first and answers 504/408 after a real delay.
+//! A control carrying the same framing header, but with the body it promises,
+//! rules out a target that is simply slow for this shape.
 
 use std::time::{Duration, Instant};
 
@@ -24,6 +26,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::error::{Result, SmugglexError};
 use crate::model::{CheckResult, Confidence};
+use crate::scanner::{MIN_DELAY_MS, TIMING_MULTIPLIER};
 
 /// HTTP/2 client connection preface (RFC 9113 §3.4).
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -45,7 +48,7 @@ const FLAG_END_HEADERS: u8 = 0x4;
 const FLAG_PADDED: u8 = 0x8;
 const FLAG_PRIORITY: u8 = 0x20;
 
-/// Number of attack confirmation retries that must also stall.
+/// Number of attack confirmation retries that must reproduce the stall signal.
 const H2_CONFIRMATION_RETRIES: usize = 2;
 
 // ----------------------------- HPACK encoding ------------------------------
@@ -97,6 +100,114 @@ fn encode_field(out: &mut Vec<u8>, field: &HField) {
             hpack_string(out, v);
         }
     }
+}
+
+// ----------------------------- HPACK decoding ------------------------------
+
+/// `:status` as an HPACK Huffman string. The code is canonical and the padding
+/// is fixed to ones (RFC 7541 §5.2), so the name has exactly one encoding.
+const HUFFMAN_STATUS_NAME: &[u8] = &[0xb8, 0x84, 0x8d, 0x36, 0xa3];
+
+/// Decode an HPACK integer (RFC 7541 §5.1) with an `n`-bit prefix, returning
+/// the value and the number of bytes consumed.
+fn decode_hpack_int(buf: &[u8], n: u32) -> Option<(usize, usize)> {
+    let max = (1usize << n) - 1;
+    let mut value = usize::from(*buf.first()?) & max;
+    if value < max {
+        return Some((value, 1));
+    }
+    // Four continuation bytes already reach 2^28, far past any index or length
+    // that fits an accepted frame, so a longer run is garbage.
+    for (i, byte) in buf[1..].iter().take(4).enumerate() {
+        value += usize::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Some((value, i + 2));
+        }
+    }
+    None
+}
+
+/// Split an HPACK string literal off the front of `buf`, returning whether it
+/// is Huffman coded, its still-encoded bytes, and the bytes consumed.
+fn decode_hpack_string(buf: &[u8]) -> Option<(bool, &[u8], usize)> {
+    let (len, used) = decode_hpack_int(buf, 7)?;
+    let end = used.checked_add(len)?;
+    Some((buf[0] & 0x80 != 0, buf.get(used..end)?, end))
+}
+
+/// Decode a Huffman-coded three-digit status. Only the digit codes of RFC 7541
+/// Appendix B are known: `0`-`2` are the 5-bit codes 0-2, `3`-`9` the 6-bit
+/// codes 25-31.
+fn decode_huffman_status(encoded: &[u8]) -> Option<u16> {
+    // Three 5- or 6-bit codes occupy 15 to 18 bits.
+    if !(2..=3).contains(&encoded.len()) {
+        return None;
+    }
+    let bits = encoded
+        .iter()
+        .fold(0u32, |acc, byte| (acc << 8) | u32::from(*byte));
+    let mut left = encoded.len() * 8;
+    let mut status = 0u16;
+    for _ in 0..3 {
+        let peek = |width: usize| Some((bits >> left.checked_sub(width)?) & ((1 << width) - 1));
+        let (digit, width) = match (peek(5)?, peek(6)) {
+            (code @ 0..=2, _) => (code, 5),
+            (_, Some(code @ 25..=31)) => (code - 22, 6),
+            _ => return None,
+        };
+        left -= width;
+        status = status * 10 + digit as u16;
+    }
+    // What remains must be padding: under one byte, all ones.
+    let padding = (1u32 << left) - 1;
+    (left < 8 && bits & padding == padding).then_some(status)
+}
+
+/// Decode `:status` from the start of a response header block. Pseudo-headers
+/// precede regular fields (RFC 9113 §8.3) and `:status` is the only response
+/// pseudo-header, so it has to be the first field. Anything else, including
+/// truncated input, yields `None`.
+fn decode_status(mut block: &[u8]) -> Option<u16> {
+    // Dynamic table size updates (001xxxxx) may precede the first field.
+    while block.first()? & 0xe0 == 0x20 {
+        let (_, used) = decode_hpack_int(block, 5)?;
+        block = &block[used..];
+    }
+    let first = *block.first()?;
+    if first & 0x80 != 0 {
+        return status_from_indexed(first);
+    }
+    // Literal field: incremental indexing (01xxxxxx) has a 6-bit name index,
+    // without indexing (0000xxxx) and never indexed (0001xxxx) a 4-bit one.
+    let (name_index, used) = decode_hpack_int(block, if first & 0x40 != 0 { 6 } else { 4 })?;
+    let mut rest = &block[used..];
+    match name_index {
+        0 => {
+            let (huffman, name, used) = decode_hpack_string(rest)?;
+            let expected = if huffman {
+                HUFFMAN_STATUS_NAME
+            } else {
+                b":status"
+            };
+            if name != expected {
+                return None;
+            }
+            rest = &rest[used..];
+        }
+        8..=14 => {} // the static table's `:status` entries
+        _ => return None,
+    }
+    let (huffman, value, _) = decode_hpack_string(rest)?;
+    let status = if huffman {
+        decode_huffman_status(value)?
+    } else if value.len() == 3 && value.iter().all(u8::is_ascii_digit) {
+        value
+            .iter()
+            .fold(0, |acc, digit| acc * 10 + u16::from(digit - b'0'))
+    } else {
+        return None;
+    };
+    (status >= 100).then_some(status)
 }
 
 /// A regular HTTP/2 header supplied by the caller or generated by a probe.
@@ -208,10 +319,11 @@ fn put_frame(out: &mut Vec<u8>, ftype: u8, flags: u8, stream: u32, payload: &[u8
 }
 
 /// Outcome of one HTTP/2 probe.
+#[derive(Clone, Copy)]
 struct H2Outcome {
     /// A response HEADERS frame arrived for our stream.
     responded: bool,
-    /// Decoded `:status`, if it was a simple static-table reference.
+    /// Decoded `:status`; `None` when the header block was malformed.
     status: Option<u16>,
     /// The peer reset our stream or closed the connection (a fast rejection,
     /// distinct from a stall).
@@ -249,13 +361,10 @@ fn headers_block(payload: &[u8], flags: u8) -> Option<&[u8]> {
 }
 
 /// Decode the response `:status` from a HEADERS frame payload, honoring the
-/// PADDED/PRIORITY prefix so the status byte is read from the actual start of
-/// the HPACK block rather than blindly from offset 0.
+/// PADDED/PRIORITY prefix so the status is read from the actual start of the
+/// HPACK block rather than blindly from offset 0.
 fn headers_status(payload: &[u8], flags: u8) -> Option<u16> {
-    headers_block(payload, flags)?
-        .first()
-        .copied()
-        .and_then(status_from_indexed)
+    decode_status(headers_block(payload, flags)?)
 }
 
 /// Map a fully-indexed `:status` HPACK byte to its code (static table 8..14).
@@ -414,10 +523,16 @@ fn scan_frames(acc: &[u8]) -> FrameScan {
             send_settings_ack = true;
         } else if ftype == FRAME_HEADERS && stream_id == 1 {
             let status = headers_status(payload, flags);
-            return FrameScan::Outcome {
-                outcome: terminal(true, status, false),
-                send_settings_ack,
-            };
+            // An interim 1xx is not the answer; the final HEADERS follows. One
+            // that also ends the stream is malformed and nothing can follow it,
+            // so it stays terminal instead of posing as a stall.
+            let interim = matches!(status, Some(100..=199)) && flags & FLAG_END_STREAM == 0;
+            if !interim {
+                return FrameScan::Outcome {
+                    outcome: terminal(true, status, false),
+                    send_settings_ack,
+                };
+            }
         } else if (ftype == FRAME_RST_STREAM && stream_id == 1) || ftype == FRAME_GOAWAY {
             return FrameScan::Outcome {
                 outcome: terminal(false, None, true),
@@ -482,6 +597,113 @@ fn stalled(o: &H2Outcome, timeout: Duration) -> bool {
     !o.responded && !o.reset && o.duration.as_millis() * 100 >= timeout.as_millis() * 80
 }
 
+/// How a target showed that its back-end was left waiting for a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallKind {
+    /// Nothing came back until our own timeout.
+    Silent,
+    /// 504 after a real delay: the front-end gave up on its back-end.
+    GatewayTimeout,
+    /// 408 after a real delay: whoever read the request gave up on its body.
+    RequestTimeout,
+}
+
+impl StallKind {
+    /// Suffix of the shape-specific detection signal (`h2_cl_stall`, ...).
+    fn signal(self) -> &'static str {
+        match self {
+            Self::Silent => "stall",
+            Self::GatewayTimeout => "gateway_timeout",
+            Self::RequestTimeout => "request_timeout",
+        }
+    }
+
+    fn attack_status(self) -> &'static str {
+        match self {
+            Self::Silent => "stream stalled (no response)",
+            Self::GatewayTimeout => "HTTP/2 504",
+            Self::RequestTimeout => "HTTP/2 408",
+        }
+    }
+}
+
+/// Classify an attack outcome. A 504/408 only counts after a real delay by the
+/// HTTP/1.1 scanner's thresholds; a fast 4xx/5xx is a rejection.
+fn stall_kind(attack: &H2Outcome, baseline: Duration, timeout: Duration) -> Option<StallKind> {
+    if stalled(attack, timeout) {
+        return Some(StallKind::Silent);
+    }
+    let millis = attack.duration.as_millis();
+    if millis <= MIN_DELAY_MS || millis <= baseline.as_millis() * TIMING_MULTIPLIER {
+        return None;
+    }
+    match attack.status {
+        Some(504) => Some(StallKind::GatewayTimeout),
+        Some(408) => Some(StallKind::RequestTimeout),
+        _ => None,
+    }
+}
+
+/// True when a control was answered properly: a response that is not itself a
+/// timeout status and did not take about as long as the attack (same 80% margin
+/// as [`stalled`]).
+fn control_answered(control: &H2Outcome, attack: &H2Outcome) -> bool {
+    control.responded
+        && !matches!(control.status, Some(408 | 504))
+        && control.duration.as_millis() * 100 < attack.duration.as_millis() * 80
+}
+
+/// One downgrade vector: the malformed attack and its well-formed counterpart.
+struct H2Shape<'a> {
+    name: &'static str,
+    desc: &'static str,
+    /// Declares a body and ends the stream on HEADERS without sending it.
+    attack: H2Request<'a>,
+    /// Same framing header, followed by exactly the body it declares.
+    control: H2Request<'a>,
+}
+
+/// Build the H2.CL and H2.TE shapes. Each control keeps the header its attack
+/// relies on, so a target that stalls on the mere presence of that header stalls
+/// on the control as well and is rejected.
+fn downgrade_shapes<'a>(
+    method: &'a str,
+    authority: &'a str,
+    path: &'a str,
+    extra: &[H2Header],
+) -> [H2Shape<'a>; 2] {
+    let request =
+        |content_length: Option<&'a str>, transfer_encoding: Option<&str>, body: &'a [u8]| {
+            let mut extra = extra.to_vec();
+            extra.extend(transfer_encoding.map(|value| H2Header {
+                name: "transfer-encoding".to_string(),
+                value: value.to_string(),
+            }));
+            H2Request {
+                method,
+                authority,
+                path,
+                extra,
+                content_length,
+                body,
+            }
+        };
+    [
+        H2Shape {
+            name: "h2.cl",
+            desc: "content-length: 50",
+            attack: request(Some("50"), None, b""),
+            control: request(Some("5"), None, b"hello"),
+        },
+        H2Shape {
+            name: "h2.te",
+            desc: "transfer-encoding: chunked",
+            attack: request(None, Some("chunked"), b""),
+            control: request(None, Some("chunked"), b"0\r\n\r\n"),
+        },
+    ]
+}
+
 /// Parameters for the real-HTTP/2 downgrade smuggling check.
 pub struct H2DowngradeParams<'a> {
     pub host: &'a str,
@@ -495,12 +717,65 @@ pub struct H2DowngradeParams<'a> {
     pub verbose: bool,
 }
 
+/// Sends one request on a fresh connection. The check only talks to the target
+/// through this, so its probe sequence can be tested without a server.
+trait Probe {
+    fn send(
+        &mut self,
+        req: &H2Request<'_>,
+        end_stream_on_headers: bool,
+    ) -> impl Future<Output = H2Outcome> + Send;
+}
+
+struct NetworkProbe<'a> {
+    host: &'a str,
+    port: u16,
+    timeout: Duration,
+}
+
+impl Probe for NetworkProbe<'_> {
+    async fn send(&mut self, req: &H2Request<'_>, end_stream_on_headers: bool) -> H2Outcome {
+        h2_probe(
+            self.host,
+            self.port,
+            req,
+            end_stream_on_headers,
+            self.timeout,
+        )
+        .await
+    }
+}
+
+/// How the route answers an ordinary request with the probe method. It is the
+/// same request every time, so it is sent at most once, and only when needed.
+async fn reference_outcome(
+    probe: &mut impl Probe,
+    cached: &mut Option<H2Outcome>,
+    request: &H2Request<'_>,
+) -> H2Outcome {
+    if let Some(outcome) = *cached {
+        return outcome;
+    }
+    let outcome = probe.send(request, false).await;
+    *cached = Some(outcome);
+    outcome
+}
+
 /// Run the real-HTTP/2 downgrade smuggling check (H2.CL / H2.TE) and return a
 /// CheckResult. Requires TLS (ALPN h2).
 pub async fn run_h2_downgrade_check(params: H2DowngradeParams<'_>) -> CheckResult {
+    let probe = NetworkProbe {
+        host: params.host,
+        port: params.port,
+        timeout: Duration::from_secs(params.timeout),
+    };
+    run_with_probe(params, probe).await
+}
+
+async fn run_with_probe(params: H2DowngradeParams<'_>, mut probe: impl Probe) -> CheckResult {
     let H2DowngradeParams {
-        host,
-        port,
+        host: _,
+        port: _,
         authority,
         path,
         method,
@@ -545,7 +820,7 @@ pub async fn run_h2_downgrade_check(params: H2DowngradeParams<'_>) -> CheckResul
         content_length: None,
         body: b"",
     };
-    let base = h2_probe(host, port, &baseline, true, dur).await;
+    let base = probe.send(&baseline, true).await;
     if !base.responded {
         return not_vulnerable(
             "no h2 response".to_string(),
@@ -559,114 +834,84 @@ pub async fn run_h2_downgrade_check(params: H2DowngradeParams<'_>) -> CheckResul
         .map(|s| format!("HTTP/2 {}", s))
         .unwrap_or_else(|| "HTTP/2 (ok)".to_string());
 
-    // A well-formed POST whose content-length matches its DATA. If even this
-    // stalls, the backend is just slow for POSTs and any finding is rejected.
-    let control = H2Request {
-        method: probe_method,
-        authority,
-        path,
-        extra: extra_headers.clone(),
-        content_length: Some("5"),
-        body: b"hello",
-    };
-
-    // Malformed attack shapes: each declares a body it never sends, so a
-    // vulnerable downgrade leaves the HTTP/1.1 backend waiting forever.
-    let h2_cl = H2Request {
-        method: probe_method,
-        authority,
-        path,
-        extra: extra_headers.clone(),
-        content_length: Some("50"),
-        body: b"",
-    };
-    let mut h2_te_headers = extra_headers.clone();
-    h2_te_headers.push(H2Header {
-        name: "transfer-encoding".to_string(),
-        value: "chunked".to_string(),
-    });
-    let h2_te = H2Request {
-        method: probe_method,
-        authority,
-        path,
-        extra: h2_te_headers,
-        content_length: None,
-        body: b"",
-    };
-    let shapes = [
-        ("h2.cl", "content-length: 50", h2_cl),
-        ("h2.te", "transfer-encoding: chunked", h2_te),
-    ];
+    let shapes = downgrade_shapes(probe_method, authority, path, &extra_headers);
+    // The H2.CL control is an ordinary request with a content-length body, so
+    // it doubles as the reference for this route. Comparing a malformed POST
+    // directly to the GET baseline would turn ordinary method routing into a
+    // misleading response-set difference.
+    let reference_request = &shapes[0].control;
+    let mut reference: Option<H2Outcome> = None;
     let mut response_diagnostics = Vec::new();
 
-    for (name, desc, attack_req) in &shapes {
-        let attack = h2_probe(host, port, attack_req, true, dur).await;
-        // Capture a well-formed response for the same method/path shape. A
-        // GET baseline is useful for connectivity, but comparing a malformed
-        // POST directly to GET would turn ordinary method routing into a
-        // misleading response-set difference.
-        let control_out = h2_probe(host, port, &control, false, dur).await;
-        if attack.responded
-            && control_out.responded
-            && attack.status.is_some()
-            && attack.status != control_out.status
-        {
-            response_diagnostics.push(format!(
-                "h2_response_status_mismatch:{}:{}:{}",
-                name,
-                control_out
-                    .status
-                    .map(|status| status.to_string())
-                    .unwrap_or_else(|| "unknown".to_string()),
-                attack
-                    .status
-                    .map(|status| status.to_string())
-                    .unwrap_or_else(|| "unknown".to_string())
-            ));
-        }
-        if !stalled(&attack, dur) {
-            continue; // responded or fast-rejected -> not this vector
-        }
+    for shape in &shapes {
+        let name = shape.name;
+        let is_te = shape.control.content_length.is_none();
+        let attack = probe.send(&shape.attack, true).await;
+        let kind = stall_kind(&attack, base.duration, dur);
 
-        if !control_out.responded || stalled(&control_out, dur) {
-            if verbose {
-                println!(
-                    "  [*] {} {} control did not produce a response — rejecting",
-                    check_name, name
-                );
+        // Require ALL retries to reproduce the same kind of signal, each right
+        // after a control that answers: transient hangs must not confirm a
+        // finding, and the stall must stay tied to the malformed framing.
+        let mut confirmed = kind.is_some();
+        let mut retries = 0;
+        while confirmed && retries < H2_CONFIRMATION_RETRIES {
+            retries += 1;
+            let control = probe.send(&shape.control, false).await;
+            if !is_te {
+                reference.get_or_insert(control);
             }
-            continue;
-        }
-        // Send a second well-formed request with DATA after the malformed
-        // probe. This confirmation is deliberately separate from the attack
-        // connection: it verifies that a valid stream shape is still accepted
-        // and that the observed stall is tied to the malformed framing.
-        let confirmation_out = h2_probe(host, port, &control, false, dur).await;
-        if !confirmation_out.responded {
-            if verbose {
-                println!(
-                    "  [*] {} {} valid DATA confirmation was rejected",
-                    check_name, name
-                );
+            confirmed = control_answered(&control, &attack);
+            // A prompt error to the H2.TE control is ambiguous. A front-end that
+            // forwards the header delivers a complete, empty chunked message, so
+            // the route answers it like any other request: 2xx/3xx, or the 401,
+            // 404 or 405 it gives everyone. An error that only the
+            // transfer-encoding request gets means the header (or the header
+            // plus DATA) was refused, which does not show that finishing the
+            // chunked body is what unblocks a back-end. So an error counts only
+            // when the content-length reference gets the same one. The cost is
+            // missing a back-end that answers the completed chunked request
+            // with an error of its own, e.g. a 400 because the front-end added
+            // a second framing header.
+            if confirmed && is_te && control.status.is_none_or(|status| status >= 400) {
+                let normal = reference_outcome(&mut probe, &mut reference, reference_request).await;
+                confirmed = normal.responded && normal.status == control.status;
             }
-            continue;
-        }
-
-        // Require ALL confirmation retries to reproduce the stall (strict;
-        // transient hangs should not confirm a finding).
-        let mut all_stalled = true;
-        for _ in 0..H2_CONFIRMATION_RETRIES {
-            if !stalled(&h2_probe(host, port, attack_req, true, dur).await, dur) {
-                all_stalled = false;
+            if !confirmed {
+                if verbose {
+                    println!(
+                        "  [*] {} {} control was not answered normally — rejecting",
+                        check_name, name
+                    );
+                }
                 break;
             }
-        }
-        if !all_stalled {
-            continue;
+            let retry = probe.send(&shape.attack, true).await;
+            confirmed = stall_kind(&retry, base.duration, dur) == kind;
         }
 
+        let Some(kind) = kind.filter(|_| confirmed) else {
+            // Not this vector. An answered attack is still worth a note when
+            // its status differs from the well-formed one; an unanswered one
+            // has nothing to compare, so it costs no further connection.
+            if let Some(status) = attack.status {
+                let normal = reference_outcome(&mut probe, &mut reference, reference_request).await;
+                if normal.responded && normal.status != Some(status) {
+                    response_diagnostics.push(format!(
+                        "h2_response_status_mismatch:{}:{}:{}",
+                        name,
+                        normal
+                            .status
+                            .map(|status| status.to_string())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        status
+                    ));
+                }
+            }
+            continue;
+        };
+
         let signals = vec![
-            format!("{}_stall", name.replace('.', "_")),
+            format!("{}_{}", name.replace('.', "_"), kind.signal()),
             "h2_downgrade_desync".to_string(),
             "control_responds".to_string(),
             "confirmation_data_responds".to_string(),
@@ -677,14 +922,14 @@ pub async fn run_h2_downgrade_check(params: H2DowngradeParams<'_>) -> CheckResul
         ];
         let payload = format!(
             "HTTP/2 {} smuggling: :method {} :authority {} :path {} {} (declared body never sent, END_STREAM on HEADERS; a valid DATA confirmation responded)",
-            name, probe_method, authority, path, desc,
+            name, probe_method, authority, path, shape.desc,
         );
         return CheckResult {
             check_type: check_name.to_string(),
             vulnerable: true,
             payload_index: Some(0),
             normal_status,
-            attack_status: Some("stream stalled (no response)".to_string()),
+            attack_status: Some(kind.attack_status().to_string()),
             normal_duration_ms: base_ms as u64,
             attack_duration_ms: Some(attack.duration.as_millis() as u64),
             timestamp: Utc::now().to_rfc3339(),
@@ -1080,5 +1325,479 @@ mod tests {
         let outcome = read_response(&mut client).await.unwrap();
         assert!(!outcome.responded);
         assert!(outcome.reset);
+    }
+
+    // ------------------------- `:status` decoding --------------------------
+
+    /// HPACK Huffman string for a string of digits (codes from RFC 7541 App. B).
+    fn huffman_digits(digits: &str) -> Vec<u8> {
+        let mut bits = String::new();
+        for digit in digits.bytes().map(|b| b - b'0') {
+            bits += &match digit {
+                0..=2 => format!("{digit:05b}"),
+                _ => format!("{:06b}", digit + 22),
+            };
+        }
+        while !bits.len().is_multiple_of(8) {
+            bits.push('1');
+        }
+        let mut out = vec![0x80 | (bits.len() / 8) as u8];
+        for byte in bits.as_bytes().chunks(8) {
+            let byte = std::str::from_utf8(byte).unwrap();
+            out.push(u8::from_str_radix(byte, 2).unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn status_decode_literal_with_indexed_name() {
+        // Incremental indexing, without indexing, never indexed; `:status` is
+        // static entry 8 (an encoder may name any of 8-14).
+        for first in [0x48, 0x4e, 0x08, 0x0e, 0x18, 0x1e] {
+            assert_eq!(
+                decode_status(&[first, 0x03, b'5', b'0', b'4']),
+                Some(504),
+                "first byte {first:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_decode_literal_with_literal_name() {
+        for first in [0x40, 0x00, 0x10] {
+            let mut raw = vec![first, 0x07];
+            raw.extend_from_slice(b":status\x03408");
+            assert_eq!(decode_status(&raw), Some(408));
+
+            let mut huffman = vec![first, 0x85];
+            huffman.extend_from_slice(HUFFMAN_STATUS_NAME);
+            huffman.extend_from_slice(&huffman_digits("403"));
+            assert_eq!(decode_status(&huffman), Some(403));
+        }
+        // Same shape, different name.
+        assert_eq!(decode_status(b"\x40\x07:method\x03504"), None);
+    }
+
+    #[test]
+    fn status_decode_huffman_values() {
+        // Fixed vectors: 504 worked out by hand, 302 and 307 from RFC 7541 C.6.
+        assert_eq!(decode_status(&[0x48, 0x83, 0x6c, 0x0d, 0x7f]), Some(504));
+        assert_eq!(decode_status(&[0x48, 0x82, 0x64, 0x02]), Some(302));
+        assert_eq!(decode_status(&[0x48, 0x83, 0x64, 0x0e, 0xff]), Some(307));
+        for status in 100..=999u16 {
+            let mut block = vec![0x48];
+            block.extend(huffman_digits(&status.to_string()));
+            assert_eq!(decode_status(&block), Some(status));
+        }
+    }
+
+    #[test]
+    fn status_decode_rejects_bad_huffman() {
+        // Zero padding bits, a letter ('a' = 00011), and too few/many digits.
+        assert_eq!(decode_status(&[0x48, 0x83, 0x6c, 0x0d, 0x00]), None);
+        assert_eq!(decode_status(&[0x48, 0x82, 0x18, 0xc7]), None);
+        for digits in ["", "5", "50", "5040", "50400"] {
+            let mut block = vec![0x48];
+            block.extend(huffman_digits(digits));
+            assert_eq!(decode_status(&block), None, "{digits:?}");
+        }
+    }
+
+    #[test]
+    fn status_decode_skips_table_size_updates() {
+        assert_eq!(decode_status(&[0x20, 0x88]), Some(200));
+        // Two updates, the second (4096) needing continuation bytes.
+        assert_eq!(
+            decode_status(&[0x20, 0x3f, 0xe1, 0x1f, 0x48, 0x03, b'5', b'0', b'4']),
+            Some(504)
+        );
+        assert_eq!(decode_status(&[0x20]), None);
+        assert_eq!(decode_status(&[0x3f, 0xe1]), None);
+    }
+
+    #[test]
+    fn status_decode_ignores_fields_after_status() {
+        assert_eq!(
+            decode_status(b"\x48\x03504\x40\x06server\x05nginx"),
+            Some(504)
+        );
+    }
+
+    #[test]
+    fn status_decode_truncated_or_garbage_is_none() {
+        let mut huffman_name = vec![0x20, 0x40, 0x85];
+        huffman_name.extend_from_slice(HUFFMAN_STATUS_NAME);
+        huffman_name.extend(huffman_digits("504"));
+        for block in [
+            b"\x48\x03504".to_vec(),
+            b"\x10\x07:status\x03504".to_vec(),
+            huffman_name,
+        ] {
+            assert_eq!(decode_status(&block), Some(504));
+            for end in 0..block.len() {
+                assert_eq!(decode_status(&block[..end]), None, "cut at {end}");
+            }
+        }
+        for garbage in [
+            &[0x80][..],                                 // index 0
+            &[0x82],                                     // :method, not :status
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff],       // unterminated index
+            &[0x5c, 0x02, b'5', b'0'],                   // content-length name
+            &[0x48, 0x03, b'5', b'x', b'4'],             // not a number
+            &[0x48, 0x03, b'0', b'9', b'9'],             // below 100
+            &[0x48, 0x02, b'5', b'0'],                   // two digits
+            &[0x48, 0x7f, 0xff, 0xff, 0xff, 0xff, 0x0f], // absurd length
+        ] {
+            assert_eq!(decode_status(garbage), None, "{garbage:02x?}");
+        }
+    }
+
+    #[test]
+    fn status_decode_never_panics() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..200_000usize {
+            let mut block = [0u8; 12];
+            for byte in &mut block {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            if let Some(status) = decode_status(&block[..round % 13]) {
+                assert!((100..=999).contains(&status));
+            }
+        }
+    }
+
+    #[test]
+    fn scan_frames_skips_interim_responses() {
+        let mut acc = Vec::new();
+        put_frame(&mut acc, FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x48\x03100").unwrap();
+        let interim_len = acc.len();
+        match scan_frames(&acc) {
+            FrameScan::NeedMore { consumed, .. } => assert_eq!(consumed, interim_len),
+            _ => panic!("an interim response must not be terminal"),
+        }
+        put_frame(&mut acc, FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x48\x03504").unwrap();
+        match scan_frames(&acc) {
+            FrameScan::Outcome { outcome, .. } => assert_eq!(outcome.status, Some(504)),
+            _ => panic!("the final response must be terminal"),
+        }
+
+        // Nothing can follow a 1xx that ends the stream: do not wait for it.
+        let mut ended = Vec::new();
+        let flags = FLAG_END_HEADERS | FLAG_END_STREAM;
+        put_frame(&mut ended, FRAME_HEADERS, flags, 1, b"\x48\x03100").unwrap();
+        assert!(matches!(scan_frames(&ended), FrameScan::Outcome { .. }));
+    }
+
+    #[tokio::test]
+    async fn read_response_waits_for_final_status_after_interim() {
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            for block in [&b"\x48\x03103"[..], &b"\x48\x83\x6c\x0d\x7f"[..]] {
+                let mut frame = Vec::new();
+                put_frame(&mut frame, FRAME_HEADERS, FLAG_END_HEADERS, 1, block).unwrap();
+                server.write_all(&frame).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            server
+        });
+        let outcome = read_response(&mut client).await.unwrap();
+        assert_eq!(outcome.status, Some(504));
+        drop(writer.await.unwrap());
+    }
+
+    // ------------------------- signal classification ------------------------
+
+    fn answer(status: u16, millis: u64) -> H2Outcome {
+        H2Outcome {
+            responded: true,
+            status: Some(status),
+            reset: false,
+            duration: Duration::from_millis(millis),
+        }
+    }
+
+    fn silence(millis: u64) -> H2Outcome {
+        H2Outcome {
+            responded: false,
+            status: None,
+            reset: false,
+            duration: Duration::from_millis(millis),
+        }
+    }
+
+    fn reset() -> H2Outcome {
+        H2Outcome {
+            reset: true,
+            ..silence(5)
+        }
+    }
+
+    #[test]
+    fn stall_kind_separates_stalls_from_rejections() {
+        let base = Duration::from_millis(50);
+        let to = Duration::from_secs(5);
+        let kind = |outcome: H2Outcome| stall_kind(&outcome, base, to);
+
+        assert_eq!(kind(silence(5000)), Some(StallKind::Silent));
+        assert_eq!(kind(answer(504, 2000)), Some(StallKind::GatewayTimeout));
+        assert_eq!(kind(answer(408, 2000)), Some(StallKind::RequestTimeout));
+
+        assert_eq!(kind(reset()), None);
+        assert_eq!(kind(answer(504, 20)), None, "fast 504 is a rejection");
+        assert_eq!(kind(answer(504, 1000)), None, "threshold is exclusive");
+        assert_eq!(kind(answer(504, 1001)), Some(StallKind::GatewayTimeout));
+        for status in [200, 400, 403, 500, 502, 503] {
+            assert_eq!(kind(answer(status, 2000)), None, "slow {status}");
+        }
+
+        // A slow target needs more than three times its own baseline.
+        let slow = Duration::from_millis(700);
+        assert_eq!(stall_kind(&answer(504, 2100), slow, to), None);
+        assert_eq!(
+            stall_kind(&answer(504, 2101), slow, to),
+            Some(StallKind::GatewayTimeout)
+        );
+    }
+
+    #[test]
+    fn control_answered_rejects_timeouts_and_slow_answers() {
+        let attack = answer(504, 2000);
+        assert!(control_answered(&answer(200, 30), &attack));
+        assert!(control_answered(&answer(405, 30), &attack));
+        assert!(!control_answered(&answer(504, 30), &attack));
+        assert!(!control_answered(&answer(408, 30), &attack));
+        assert!(!control_answered(&answer(200, 1900), &attack));
+        assert!(!control_answered(&silence(5000), &attack));
+        assert!(!control_answered(&reset(), &attack));
+    }
+
+    #[test]
+    fn controls_keep_the_framing_header_and_complete_the_body() {
+        let extra = parse_extra_headers(&["X-Test: 1".to_string()], &["sid=abc".to_string()]);
+        let [cl, te] = downgrade_shapes("PUT", "h.test", "/a", &extra);
+
+        assert_eq!(cl.name, "h2.cl");
+        assert_eq!(cl.attack.content_length, Some("50"));
+        assert_eq!(cl.control.content_length, Some("5"));
+        assert_eq!(cl.control.body, b"hello");
+        assert_eq!(cl.control.extra, extra);
+
+        assert_eq!(te.name, "h2.te");
+        assert_eq!(te.control.content_length, None);
+        assert_eq!(te.control.body, b"0\r\n\r\n");
+        // Attack and control differ in nothing but the body.
+        assert_eq!(te.attack.header_block(), te.control.header_block());
+        assert_eq!(te.control.extra[..extra.len()], extra);
+        assert_eq!(
+            te.control.extra.last(),
+            Some(&H2Header {
+                name: "transfer-encoding".to_string(),
+                value: "chunked".to_string()
+            })
+        );
+
+        for shape in [&cl, &te] {
+            assert!(shape.attack.body.is_empty());
+            for request in [&shape.attack, &shape.control] {
+                assert_eq!(
+                    (request.method, request.authority, request.path),
+                    ("PUT", "h.test", "/a")
+                );
+            }
+        }
+    }
+
+    // ------------------------------ probe flow ------------------------------
+
+    /// Target model: maps a request kind to an outcome and records the order.
+    struct FakeTarget<'a, F> {
+        answer: F,
+        log: &'a mut Vec<&'static str>,
+    }
+
+    impl<F: FnMut(&'static str, usize) -> H2Outcome + Send> Probe for FakeTarget<'_, F> {
+        async fn send(&mut self, req: &H2Request<'_>, end_stream: bool) -> H2Outcome {
+            let te = req.extra.iter().any(|h| h.name == "transfer-encoding");
+            let kind = match (te, req.content_length, end_stream) {
+                (false, None, true) => "baseline",
+                (false, Some(_), true) => "cl-attack",
+                (false, Some(_), false) => "cl-control",
+                (true, None, true) => "te-attack",
+                (true, None, false) => "te-control",
+                _ => panic!("unexpected request shape"),
+            };
+            let earlier = self.log.iter().filter(|seen| **seen == kind).count();
+            self.log.push(kind);
+            (self.answer)(kind, earlier)
+        }
+    }
+
+    /// Run the check against `target(kind, how_many_of_that_kind_came_before)`.
+    async fn check(
+        target: impl FnMut(&'static str, usize) -> H2Outcome + Send,
+    ) -> (CheckResult, Vec<&'static str>) {
+        let mut log = Vec::new();
+        let params = H2DowngradeParams {
+            host: "h.test",
+            port: 443,
+            authority: "h.test",
+            path: "/",
+            method: "POST",
+            custom_headers: &[],
+            cookies: &[],
+            timeout: 5,
+            verbose: false,
+        };
+        let probe = FakeTarget {
+            answer: target,
+            log: &mut log,
+        };
+        let result = run_with_probe(params, probe).await;
+        (result, log)
+    }
+
+    #[tokio::test]
+    async fn clean_target_shares_one_control() {
+        let (result, log) = check(|_, _| answer(200, 10)).await;
+        assert!(!result.vulnerable);
+        assert!(result.diagnostics.is_empty());
+        assert_eq!(log, ["baseline", "cl-attack", "cl-control", "te-attack"]);
+    }
+
+    #[tokio::test]
+    async fn resetting_target_needs_no_control() {
+        let (result, log) = check(|kind, _| match kind {
+            "baseline" => answer(200, 10),
+            _ => reset(),
+        })
+        .await;
+        assert!(!result.vulnerable);
+        assert_eq!(log, ["baseline", "cl-attack", "te-attack"]);
+    }
+
+    #[tokio::test]
+    async fn status_mismatch_compares_with_the_well_formed_post() {
+        let (result, _) = check(|kind, _| match kind {
+            "baseline" => answer(200, 10),
+            "cl-attack" => answer(400, 10),
+            "te-attack" => answer(501, 10),
+            _ => answer(405, 10),
+        })
+        .await;
+        assert!(!result.vulnerable);
+        assert_eq!(
+            result.diagnostics,
+            [
+                "h2_response_status_mismatch:h2.cl:405:400",
+                "h2_response_status_mismatch:h2.te:405:501"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_cl_signals_name_the_observed_stall() {
+        for (attack, signal, status) in [
+            (silence(5000), "h2_cl_stall", "stream stalled (no response)"),
+            (answer(504, 2000), "h2_cl_gateway_timeout", "HTTP/2 504"),
+            (answer(408, 2000), "h2_cl_request_timeout", "HTTP/2 408"),
+        ] {
+            let (result, log) = check(|kind, _| match kind {
+                "cl-attack" => attack,
+                _ => answer(200, 10),
+            })
+            .await;
+            assert!(result.vulnerable, "{signal}");
+            assert_eq!(result.detection_signals[0], signal);
+            assert_eq!(result.attack_status.as_deref(), Some(status));
+            assert_eq!(
+                log,
+                [
+                    "baseline",
+                    "cl-attack",
+                    "cl-control",
+                    "cl-attack",
+                    "cl-control",
+                    "cl-attack"
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_must_repeat_the_same_signal() {
+        for (nth, other) in [
+            (1, silence(5000)),
+            (2, answer(408, 2000)),
+            (2, answer(504, 20)),
+            (1, answer(200, 10)),
+        ] {
+            let (result, _) = check(|kind, earlier| match kind {
+                "cl-attack" if earlier == nth => other,
+                "cl-attack" => answer(504, 2000),
+                _ => answer(200, 10),
+            })
+            .await;
+            assert!(!result.vulnerable);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_second_control_rejects_the_finding() {
+        let (result, log) = check(|kind, earlier| match kind {
+            "cl-attack" => answer(504, 2000),
+            "cl-control" if earlier == 1 => answer(504, 2000),
+            _ => answer(200, 10),
+        })
+        .await;
+        assert!(!result.vulnerable);
+        assert_eq!(log.iter().filter(|kind| **kind == "cl-attack").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn stalling_on_the_te_header_alone_is_not_a_finding() {
+        for stall in [silence(5000), answer(504, 2000)] {
+            let (result, log) = check(|kind, _| match kind {
+                "te-attack" | "te-control" => stall,
+                _ => answer(200, 10),
+            })
+            .await;
+            assert!(!result.vulnerable);
+            assert_eq!(log.len(), 5, "one rejected control ends it: {log:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn te_control_error_counts_only_when_the_route_gives_it_anyway() {
+        // (H2.TE control, ordinary POST, vulnerable)
+        for (te_control, cl_control, vulnerable) in [
+            (200, 200, true),
+            (302, 200, true),
+            (405, 405, true),
+            (400, 400, true),
+            (400, 200, false),
+            (400, 405, false),
+            (403, 200, false),
+            (502, 200, false),
+        ] {
+            let (result, log) = check(|kind, _| match kind {
+                "te-attack" => silence(5000),
+                "te-control" => answer(te_control, 10),
+                "cl-control" => answer(cl_control, 10),
+                "cl-attack" => reset(),
+                _ => answer(200, 10),
+            })
+            .await;
+            assert_eq!(result.vulnerable, vulnerable, "{te_control}/{cl_control}");
+            assert!(
+                log.iter().filter(|kind| **kind == "cl-control").count() <= 1,
+                "the reference is sent at most once: {log:?}"
+            );
+            if vulnerable {
+                assert_eq!(result.detection_signals[0], "h2_te_stall");
+            }
+        }
     }
 }

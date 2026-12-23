@@ -9,7 +9,7 @@ smugglex includes 10 checks for HTTP request smuggling. They look for difference
 |-------|-------------|
 | [CL.TE](/checks/cl-te/) | Content-Length vs Transfer-Encoding |
 | [TE.CL](/checks/te-cl/) | Transfer-Encoding vs Content-Length |
-| [TE.TE](/checks/te-te/) | Transfer-Encoding obfuscation (40+ variants) |
+| [TE.TE](/checks/te-te/) | Transfer-Encoding obfuscation with two headers |
 | [H2C](/checks/h2c/) | HTTP/2 Cleartext smuggling |
 | [H2](/checks/h2/) | HTTP/2 protocol smuggling |
 | [CL-Edge](/checks/cl-edge/) | Content-Length edge cases |
@@ -25,6 +25,18 @@ smugglex -c cl-te,te-cl https://target.com
 ```
 
 With no `-c/--checks`, smugglex runs the default set (`cl-te`, `te-cl`, `te-te`, `h2c`, `h2`, `cl-edge`, plus `h2-downgrade` on `https` targets). The opt-in `cl-0`, `0-cl`, and `parser-discrepancy` checks run only when named explicitly.
+
+## HTTP/2 Downgrade
+
+`h2-downgrade` declares a body it never sends and looks for a back-end that waits for it. The first detection signal names what was observed:
+
+| Signal | Meaning |
+|--------|---------|
+| `h2_cl_stall`, `h2_te_stall` | No response until the timeout |
+| `h2_cl_gateway_timeout`, `h2_te_gateway_timeout` | The front-end gave up on the back-end and answered 504 after a delay |
+| `h2_cl_request_timeout`, `h2_te_request_timeout` | 408 after a delay |
+
+If the front-end's own back-end timeout is close to `--timeout`, answers can alternate between 504 and silence and the finding is not confirmed. Use a different `--timeout` in that case.
 
 ## Detection Method
 

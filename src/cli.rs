@@ -331,6 +331,10 @@ pub struct Cli {
     #[arg(help_heading = "REQUEST", short = 'x', long = "proxy")]
     pub proxy: Option<String>,
 
+    /// Send the full payload corpus instead of the core technique set
+    #[arg(help_heading = "DETECT", long = "thorough", action = clap::ArgAction::SetTrue)]
+    pub thorough: bool,
+
     /// Maximum number of payloads to test per check type
     #[arg(help_heading = "DETECT", long = "max-payloads", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub max_payloads: Option<usize>,

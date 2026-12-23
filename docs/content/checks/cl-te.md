@@ -19,6 +19,31 @@ SMUGGLED
 
 The front-end sends all 13 bytes. The back-end reads `0\r\n\r\n` (chunk end) and treats `SMUGGLED` as the start of the next request.
 
+## Detection
+
+smugglex sends a request whose body is incomplete only for a server that reads chunks:
+
+```
+POST / HTTP/1.1
+Content-Length: 4
+Transfer-Encoding: chunked
+
+1
+Z
+Q
+
+```
+
+A front-end using Content-Length forwards `1\r\nZ`, and the back-end waits for the rest of the chunk. A front-end that reads chunks rejects the invalid size `Q`, so the probe leaves nothing behind on a TE.CL target.
+
+A slow response is confirmed with three rounds of control, then probe. The control keeps every header, including an obfuscated `Transfer-Encoding`, and changes only the length and body so that both framings agree. Every control must be fast and every probe slow. If the control stalls too, the target reacts to the header itself and the finding is rejected; after two of those the check stops with `early_termination:header_reactive_stall`.
+
+Some routes are slow for every request body, such as a login form. When an ordinary request with a body is as slow as the control, smugglex raises its threshold to that duration and goes on, so a probe has to be slower than a normal body on that route.
+
+If no probe is slow, smugglex leaves a single byte on the connection (`0\r\n\r\nG`) and checks whether the following requests change. The same sequence with a harmless request must not change them. If it does, the target started blocking or rate limiting the scan, which is reported as `target_state_changed`.
+
+`cl-te` always runs first. When it finds a vulnerability, probes that would leave bytes on the back-end connection are not sent: `te-cl` is reported as `skipped:cl_te_confirmed`, and other checks list the number of withheld payloads as `skipped_payloads:cl_te_confirmed=N`.
+
 ## Run
 
 ```bash

@@ -14,6 +14,9 @@
 use chrono::Utc;
 use indicatif::ProgressBar;
 use smugglex::model::CheckResult;
+use smugglex::payloads::{
+    PayloadTier, get_cl_te_payloads_for, get_te_cl_payloads_for, get_te_te_payloads_for,
+};
 use smugglex::scanner::{
     CONFIRMATION_RETRIES, CheckParams, DEFAULT_BASELINE_COUNT, MIN_DELAY_MS, TIMING_MULTIPLIER,
     run_checks_for_type,
@@ -23,6 +26,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+#[path = "harness/chain.rs"]
+mod chain;
+use chain::{ChainConfig, Framing, MockChain};
 
 // ========== Constants Tests ==========
 
@@ -1628,11 +1635,10 @@ async fn start_uniformly_slow_post_server() -> (String, u16, tokio::task::JoinHa
     (host, port, handle)
 }
 
-/// Mock server that is slow ONLY when the request carries a Transfer-Encoding
-/// header. This simulates a real smuggling-vulnerable backend whose desync is
-/// triggered by the TE header, while shape-matched non-TE requests respond
-/// promptly.
-async fn start_te_specific_slow_server() -> (String, u16, tokio::task::JoinHandle<()>) {
+/// Mock server that is slow whenever the request carries a Transfer-Encoding
+/// header, whatever the body looks like. No framing disagreement is involved:
+/// this is a WAF tarpit or a slow TE+CL code path.
+async fn start_te_reactive_server() -> (String, u16, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let host = addr.ip().to_string();
@@ -1710,31 +1716,52 @@ async fn test_uniform_slow_backend_rejected_via_control() {
     );
 }
 
-/// True positive: a TE-carrying payload against a TE-specific slow backend must
-/// still be flagged — the control (no TE) responds quickly, so the comparison
-/// confirms smuggling rather than rejecting it.
+/// FP rejection: a target that stalls on the Transfer-Encoding header itself
+/// also stalls on the aligned control, so nothing may be reported and the check
+/// must stop after two techniques instead of paying two timeouts for each.
 #[tokio::test]
-async fn test_te_specific_slow_backend_still_detected() {
-    let (host, port, handle) = start_te_specific_slow_server().await;
+async fn test_header_reactive_stall_rejected_and_abandoned() {
+    let (host, port, handle) = start_te_reactive_server().await;
 
-    let pb = ProgressBar::new_spinner();
-    pb.finish_and_clear();
+    let payloads = get_cl_te_payloads_for(PayloadTier::Core, "/", &host, "POST", &[], &[]);
+    let start = std::time::Instant::now();
+    let check_result = run_check("cl-te", &host, port, payloads).await;
+    let elapsed = start.elapsed();
 
-    let attack_requests = vec![format!(
-        "POST / HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n0\r\n\r\nG",
-        host
-    )];
+    handle.abort();
+    assert!(
+        !check_result.vulnerable,
+        "a stall on the header itself is not a desync: {:?}",
+        check_result.detection_signals
+    );
+    assert_eq!(
+        check_result.diagnostics,
+        ["early_termination:header_reactive_stall"]
+    );
+    // Two techniques, one probe and one control each, 2s per stall.
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "the check must stop after two rejections, took {elapsed:?}"
+    );
+}
 
-    let result = run_checks_for_type(CheckParams {
+// ========== Mock Chain Tests ==========
+
+/// Run one check with the defaults every chain test shares.
+async fn run_check(
+    check_name: &str,
+    host: &str,
+    port: u16,
+    attack_requests: Vec<Vec<u8>>,
+) -> CheckResult {
+    let pb = ProgressBar::hidden();
+    run_checks_for_type(CheckParams {
         pb: &pb,
-        check_name: "CL.TE",
-        host: &host,
+        check_name,
+        host,
         port,
         path: "/",
-        attack_requests: attack_requests
-            .into_iter()
-            .map(String::into_bytes)
-            .collect(),
+        attack_requests,
         timeout: 5,
         verbose: false,
         use_tls: false,
@@ -1744,14 +1771,246 @@ async fn test_te_specific_slow_backend_still_detected() {
         delay: 0,
         baseline_count: DEFAULT_BASELINE_COUNT,
     })
-    .await;
+    .await
+    .unwrap()
+}
 
-    handle.abort();
-    let check_result = result.unwrap();
-    assert!(
-        check_result.vulnerable,
-        "TE-specific slow backend must remain detected after control comparison"
-    );
+fn has_signal(result: &CheckResult, signal: &str) -> bool {
+    result.detection_signals.iter().any(|s| s == signal)
+}
+
+/// Every request with a body takes 500ms on this route, controls included. That
+/// must neither end the check early nor hide a back-end that also waits for the
+/// missing body bytes.
+#[tokio::test]
+async fn test_slow_body_route_does_not_hide_cl_te() {
+    let start = |back| {
+        MockChain::start(ChainConfig {
+            front: Framing::ContentLength,
+            back,
+            body_timeout: Some(Duration::from_millis(800)),
+            ban_after: None,
+            body_delay: Some(Duration::from_millis(500)),
+        })
+    };
+    // The mock ignores obfuscated headers, so the technique that works comes
+    // after more slow controls than `HEADER_REACTIVE_LIMIT` allows.
+    let payloads = |host: &str| {
+        let mut payloads = get_cl_te_payloads_for(PayloadTier::Core, "/", host, "POST", &[], &[]);
+        payloads[..5].rotate_left(1);
+        payloads.truncate(5);
+        payloads
+    };
+
+    let chain = start(Framing::TransferEncoding).await;
+    let result = run_check("cl-te", &chain.host, chain.port, payloads(&chain.host)).await;
+    assert!(result.vulnerable, "diagnostics: {:?}", result.diagnostics);
+    assert_eq!(result.payload_index, Some(4));
+    assert!(has_signal(&result, "aligned_control_fast:3/3"));
+
+    let healthy = start(Framing::ContentLength).await;
+    let result = run_check(
+        "cl-te",
+        &healthy.host,
+        healthy.port,
+        payloads(&healthy.host),
+    )
+    .await;
+    assert!(!result.vulnerable, "{:?}", result.detection_signals);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    // The cost of a body is learned once: 6 baseline requests, 5 probes, one
+    // aligned and one plain control, one plant with 3 follow-ups.
+    assert_eq!(healthy.requests().len(), 17);
+}
+
+/// A back-end that gives up on the body after 600ms answers well below the
+/// `MIN_DELAY_MS` floor. The paired rounds still have to find it, at medium
+/// confidence at most.
+#[tokio::test]
+async fn test_sub_second_cl_te_detected() {
+    let chain = MockChain::start(ChainConfig {
+        front: Framing::ContentLength,
+        back: Framing::TransferEncoding,
+        body_timeout: Some(Duration::from_millis(600)),
+        ban_after: None,
+        body_delay: None,
+    })
+    .await;
+    let payloads = get_cl_te_payloads_for(PayloadTier::Core, "/", &chain.host, "POST", &[], &[]);
+    let result = run_check("cl-te", &chain.host, chain.port, payloads).await;
+
+    assert!(result.vulnerable, "diagnostics: {:?}", result.diagnostics);
+    assert!(u128::from(result.attack_duration_ms.unwrap()) < MIN_DELAY_MS);
+    assert_eq!(result.confidence, Some(smugglex::model::Confidence::Medium));
+    assert!(has_signal(&result, "direction:CL.TE"));
+    assert!(has_signal(&result, "aligned_control_fast:3/3"));
+}
+
+/// Each direction's probes may only fire on a target with that desync. The two
+/// used to be swapped, which labeled every finding with the opposite name.
+#[tokio::test]
+async fn test_directions_are_not_confused() {
+    let body_timeout = Some(Duration::from_millis(600));
+    for (front, back, vulnerable_check) in [
+        (Framing::ContentLength, Framing::TransferEncoding, "cl-te"),
+        (Framing::TransferEncoding, Framing::ContentLength, "te-cl"),
+    ] {
+        for (check, payloads) in [
+            (
+                "cl-te",
+                get_cl_te_payloads_for(PayloadTier::Core, "/", "h.test", "POST", &[], &[]),
+            ),
+            (
+                "te-cl",
+                get_te_cl_payloads_for(PayloadTier::Core, "/", "h.test", "POST", &[], &[]),
+            ),
+        ] {
+            // A fresh chain per check: te-cl leaves a byte on the CL.TE one,
+            // which is why a scan never runs it there.
+            let chain = MockChain::start(ChainConfig {
+                front,
+                back,
+                body_timeout,
+                ban_after: None,
+                body_delay: None,
+            })
+            .await;
+            let result = run_check(check, &chain.host, chain.port, payloads).await;
+            assert_eq!(
+                result.vulnerable,
+                check == vulnerable_check,
+                "{check} on a {vulnerable_check} target: {:?}",
+                result.detection_signals
+            );
+        }
+    }
+}
+
+/// TE.TE does not know which server ignores the obfuscated header, so it has to
+/// find both directions and name the one it found.
+#[tokio::test]
+async fn test_te_te_reports_the_direction() {
+    for (front, back, signal) in [
+        (
+            Framing::ContentLength,
+            Framing::TransferEncoding,
+            "direction:CL.TE",
+        ),
+        (
+            Framing::TransferEncoding,
+            Framing::ContentLength,
+            "direction:TE.CL",
+        ),
+    ] {
+        let chain = MockChain::start(ChainConfig {
+            front,
+            back,
+            body_timeout: Some(Duration::from_millis(600)),
+            ban_after: None,
+            body_delay: None,
+        })
+        .await;
+        let payloads =
+            get_te_te_payloads_for(PayloadTier::Core, "/", &chain.host, "POST", &[], &[]);
+        let result = run_check("te-te", &chain.host, chain.port, payloads).await;
+        assert!(result.vulnerable, "{signal}");
+        assert!(
+            has_signal(&result, signal),
+            "{:?}",
+            result.detection_signals
+        );
+        if signal == "direction:CL.TE" {
+            assert!(
+                !chain
+                    .requests()
+                    .iter()
+                    .any(|request| request.ends_with(b"\r\n\r\n0\r\n\r\nX")),
+                "the TE.CL pass must not reach a target the CL.TE pass confirmed"
+            );
+        }
+    }
+}
+
+/// A CL.TE target that answers an incomplete body at once shows no timing signal.
+/// Only the byte its back-end keeps gives it away.
+#[tokio::test]
+async fn test_second_request_desync_detected_without_timing_signal() {
+    let chain = MockChain::start(ChainConfig {
+        front: Framing::ContentLength,
+        back: Framing::TransferEncoding,
+        body_timeout: None,
+        ban_after: None,
+        body_delay: None,
+    })
+    .await;
+    let payloads = get_cl_te_payloads_for(PayloadTier::Core, "/", &chain.host, "POST", &[], &[]);
+    let result = run_check("cl-te", &chain.host, chain.port, payloads).await;
+
+    assert!(result.vulnerable, "diagnostics: {:?}", result.diagnostics);
+    assert!(has_signal(&result, "second_request_desync"));
+    assert!(has_signal(&result, "direction:CL.TE"));
+    let plant = b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG";
+    let plants = chain
+        .requests()
+        .iter()
+        .filter(|request| request.ends_with(plant))
+        .count();
+    assert_eq!(plants, 2, "the divergence must reproduce across two plants");
+}
+
+/// The second-request probe plants CL.TE residue, so only the CL.TE check runs it.
+#[tokio::test]
+async fn test_second_request_probe_runs_for_cl_te_only() {
+    let chain = MockChain::start(ChainConfig {
+        front: Framing::ContentLength,
+        back: Framing::ContentLength,
+        body_timeout: None,
+        ban_after: None,
+        body_delay: None,
+    })
+    .await;
+    for (check, plants) in [("te-te", 0), ("cl-te", 1)] {
+        let payloads =
+            get_cl_te_payloads_for(PayloadTier::Core, "/", &chain.host, "POST", &[], &[]);
+        let result = run_check(check, &chain.host, chain.port, payloads).await;
+        assert!(!result.vulnerable);
+        let sent = chain
+            .requests()
+            .iter()
+            .filter(|request| request.ends_with(b"\r\n\r\n0\r\n\r\nG"))
+            .count();
+        assert_eq!(sent, plants, "plants sent once {check} has run");
+    }
+}
+
+/// FP rejection: a WAF that blocks the scanner after a number of suspicious
+/// requests makes every follow-up diverge from the baseline, with or without a
+/// plant. The block may start during the payload loop or with the plant itself.
+#[tokio::test]
+async fn test_ban_after_n_requests_is_not_a_second_request_desync() {
+    let payloads = get_cl_te_payloads_for(PayloadTier::Core, "/", "h.test", "POST", &[], &[]);
+    // `ban_after` counts the requests with the plain header only.
+    let plain_te = payloads
+        .iter()
+        .filter(|p| String::from_utf8_lossy(p).contains("\r\nTransfer-Encoding: chunked\r\n"))
+        .count();
+    for ban_after in [0, plain_te] {
+        let chain = MockChain::start(ChainConfig {
+            front: Framing::ContentLength,
+            back: Framing::ContentLength,
+            body_timeout: None,
+            ban_after: Some(ban_after),
+            body_delay: None,
+        })
+        .await;
+        let result = run_check("cl-te", &chain.host, chain.port, payloads.clone()).await;
+        assert!(
+            !result.vulnerable,
+            "ban after {ban_after}: {:?}",
+            result.detection_signals
+        );
+        assert_eq!(result.diagnostics, ["target_state_changed"]);
+    }
 }
 
 /// Noise-aware threshold: a noisy baseline whose max approaches the attack
@@ -1887,8 +2146,9 @@ async fn test_body_divergence_overrides_control_timing_similarity() {
     let pb = ProgressBar::new_spinner();
     pb.finish_and_clear();
 
+    // `+6` has no aligned control, so this exercises the framing-stripped one.
     let attack_requests = vec![format!(
-        "POST / HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n0\r\n\r\nG",
+        "POST / HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: +6\r\n\r\n0\r\n\r\nG",
         host
     )];
 
@@ -2045,11 +2305,12 @@ async fn test_consecutive_fp_rejections_short_circuit_check() {
     pb.finish_and_clear();
 
     // Provide many payload variants so iteration would be very expensive
-    // without early termination. Each is a CL.TE-shaped TE payload.
+    // without early termination. Each is a CL.TE-shaped TE payload. `+6` has no
+    // aligned control, so this exercises the framing-stripped one.
     let attack_requests: Vec<String> = (0..20)
         .map(|i| {
             format!(
-                "POST /p{} HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n0\r\n\r\nG",
+                "POST /p{} HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: +6\r\n\r\n0\r\n\r\nG",
                 i, host
             )
         })
@@ -2176,8 +2437,9 @@ async fn test_followup_divergence_signal_recorded() {
     let pb = ProgressBar::new_spinner();
     pb.finish_and_clear();
 
+    // `+6` has no aligned control, so this exercises the framing-stripped one.
     let attack_requests = vec![format!(
-        "POST / HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n0\r\n\r\nG",
+        "POST / HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: +6\r\n\r\n0\r\n\r\nG",
         host
     )];
 
@@ -2267,4 +2529,76 @@ async fn test_detection_signals_populated_for_timing_only() {
         "Timing-only detection must record timing_anomaly signal, got: {:?}",
         check_result.detection_signals
     );
+}
+
+/// A page this size does not fit into the socket buffers of a loopback
+/// connection, so the server only gets it out if the client reads it.
+const LARGE_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+#[tokio::test]
+async fn only_the_second_request_plant_reads_large_pages_to_the_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // (request, whether the whole page was written before the client hung up)
+    let log = Arc::new(std::sync::Mutex::new(Vec::<(Vec<u8>, bool)>::new()));
+    let server_log = log.clone();
+    let page: Arc<Vec<u8>> = Arc::new(vec![b'y'; LARGE_PAGE_BYTES]);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (log, page) = (server_log.clone(), page.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                // Read-to-close framing: a capped body is only a lower bound.
+                let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let sent = socket.write_all(head).await.is_ok()
+                    && socket.write_all(&page).await.is_ok()
+                    && socket.shutdown().await.is_ok();
+                log.lock().unwrap().push((buf[..n].to_vec(), sent));
+            });
+        }
+    });
+
+    let host = addr.ip().to_string();
+    let pb = ProgressBar::hidden();
+    let attack_requests =
+        get_cl_te_payloads_for(PayloadTier::Core, "/", &host, "POST", &[], &[])[..2].to_vec();
+    let result = run_checks_for_type(CheckParams {
+        pb: &pb,
+        check_name: "cl-te",
+        host: &host,
+        port: addr.port(),
+        path: "/",
+        attack_requests,
+        timeout: 5,
+        verbose: false,
+        use_tls: false,
+        export_dir: None,
+        current_check: 1,
+        total_checks: 1,
+        delay: 0,
+        baseline_count: 3,
+    })
+    .await
+    .unwrap();
+    // The server notices the last hang-ups slightly after the scan returns.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    server.abort();
+
+    assert!(!result.vulnerable, "{result:?}");
+    let log = log.lock().unwrap();
+    let plants = log
+        .iter()
+        .filter(|(request, _)| request.ends_with(b"0\r\n\r\nG"))
+        .count();
+    assert_eq!(plants, 1, "a clean target gets a single plant");
+    assert!(log.len() > plants);
+    for (request, sent) in log.iter() {
+        assert_eq!(
+            *sent,
+            request.ends_with(b"0\r\n\r\nG"),
+            "{:?}",
+            String::from_utf8_lossy(request)
+        );
+    }
 }
