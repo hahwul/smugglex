@@ -13,7 +13,7 @@ The check is opt-in because on a vulnerable target it leaves bytes in a back-end
 2. It sends a setup request whose body is the start of another request. On the same connection, a normal `GET` follows at once. If the follow-up is answered like the baseline, this case is done.
 3. If not, smugglex sends the same pair with a blank line between body and follow-up to find out which server read the body as a request.
 4. Two more ordinary requests must be answered like the baseline.
-5. A control must behave normally: the same setup request with a blank line as its body. Servers skip a blank line in front of a request, even when they ignore `Content-Length`. The attack must then be reproduced twice, with a control for each.
+5. A control must behave normally: the same setup request with a blank line as its body. Servers skip a blank line in front of a request, even when they ignore `Content-Length`. If one answers it with an error instead, and with another one than after the attack, the control has no body at all. The attack must then be reproduced twice, with a control for each.
 
 A clean target costs one request plus two per case. A finding takes about 17.
 
@@ -42,7 +42,7 @@ With an unusual `Content-Length` spelling, only the first case is a finding. A s
 | Signal | Meaning |
 |--------|---------|
 | `cl0_response_queue_shift` | The follow-up was not answered like the baseline |
-| `cl0_control_matches_baseline` | With a blank line as the body, it was |
+| `cl0_control_matches_baseline` | With a blank line as the body, it was. Some servers, such as gunicorn, reject a blank line in front of a request. For them it is a setup request without a body |
 | `cl0_confirmation_runs=2` | Number of times the attack was reproduced |
 | `cl0_parsed_by_back_end` | A server behind the front-end read the body as a request |
 | `cl0_parsed_by_front_end` | The server smugglex is connected to did |
@@ -57,7 +57,7 @@ With an unusual `Content-Length` spelling, only the first case is a finding. A s
 |------------|---------|
 | `cl0_no_confirmed_response_queue_shift` | No case led to a finding |
 | `cl0_baseline_no_response` | The ordinary request got no answer, so nothing was tested |
-| `cl0_connection_not_reused:<case>` | The follow-up got no answer on the connection of the setup request, for example because the server closed it. This is not a clean result. The check stops after two such cases in a row |
+| `cl0_connection_not_reused:<case>` | The follow-up got no answer on the connection of the setup request, for example because the server closed it. This is not a clean result. If the first two cases both end like this, the check stops |
 | `cl0_setup_unanswered:<case>` | The setup request got no answer. It counts like the diagnostic above |
 | `cl0_length_field_ignored:<case>` | The server does not know this `Content-Length` spelling. This is harmless |
 | `cl0_followup_refused:<case>` | The follow-up got `403`, `429`, `503` or no answer, but ordinary requests still work |
@@ -74,6 +74,7 @@ With an unusual `Content-Length` spelling, only the first case is a finding. A s
 | `get` | `GET` with a body |
 | `space-before-colon` | `Content-Length : N` |
 | `folded-line` | `Content-Length` on a continuation line of another header |
+| `long-header-name` | A header name that starts with `Content-Length` and is 256 bytes longer, then the real `Content-Length` ([CVE-2021-40346](https://nvd.nist.gov/vuln/detail/CVE-2021-40346)) |
 
 `--max-payloads` limits the number of cases, in this order.
 
