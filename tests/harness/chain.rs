@@ -53,6 +53,8 @@ pub struct ChainConfig {
     /// later ones stay on a connection that no other request uses, as with a
     /// front-end whose threads have their own back-end connections.
     pub plants_in_reach: usize,
+    /// Which bodies the application answers with 422.
+    pub rejects: Option<RejectedBodies>,
 }
 
 // Not every test binary that includes this module needs both.
@@ -61,6 +63,13 @@ pub struct ChainConfig {
 pub enum TeWaf {
     Refuse,
     Stall(Duration),
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RejectedBodies {
+    Empty,
+    All,
 }
 
 impl Default for ChainConfig {
@@ -81,6 +90,7 @@ impl Default for ChainConfig {
             strict: false,
             any_method: false,
             plants_in_reach: usize::MAX,
+            rejects: None,
         }
     }
 }
@@ -116,7 +126,7 @@ impl MockChain {
                         let count = |test: &dyn Fn(&[u8]) -> bool| {
                             log.iter().filter(|request| test(request)).count()
                         };
-                        let plants = count(&|request| request.ends_with(b"GET / "));
+                        let plants = count(&|request| request.ends_with(b"GET / H"));
                         (
                             log.len(),
                             count(&|request| has_te(&config, request)),
@@ -173,6 +183,18 @@ impl Drop for MockChain {
     }
 }
 
+/// The application's answer to a request whose body it sees as empty or not.
+fn application(config: &ChainConfig, request: &[u8], empty: bool) -> &'static str {
+    match config.rejects {
+        Some(rejects)
+            if request.starts_with(b"POST ") && (empty || rejects == RejectedBodies::All) =>
+        {
+            "422 Unprocessable Content"
+        }
+        _ => "200 OK",
+    }
+}
+
 async fn answer(config: &ChainConfig, request: &[u8], poisoned: &Mutex<Vec<u8>>) -> &'static str {
     let text = String::from_utf8_lossy(request);
     if text.to_ascii_lowercase().contains("transfer-encoding") {
@@ -193,7 +215,7 @@ async fn answer(config: &ChainConfig, request: &[u8], poisoned: &Mutex<Vec<u8>>)
     }
     let prefix = std::mem::take(&mut *poisoned.lock().unwrap());
     if !prefix.is_empty() {
-        // `GGET / HTTP/1.1` is well-formed, `GET / GET / HTTP/1.1` is not.
+        // `GGET / HTTP/1.1` is well-formed, `GET / HGET / HTTP/1.1` is not.
         return match (prefix.contains(&b' '), config.any_method) {
             (true, _) => "400 Bad Request",
             (false, false) => "405 Method Not Allowed",
@@ -212,7 +234,11 @@ async fn answer(config: &ChainConfig, request: &[u8], poisoned: &Mutex<Vec<u8>>)
     }
     if !has_te(config, request) {
         let refused = config.strict && text.to_ascii_lowercase().contains("transfer");
-        return if refused { "400 Bad Request" } else { "200 OK" };
+        return if refused {
+            "400 Bad Request"
+        } else {
+            application(config, request, declared == 0)
+        };
     }
 
     let forwarded = match config.front {
@@ -229,7 +255,7 @@ async fn answer(config: &ChainConfig, request: &[u8], poisoned: &Mutex<Vec<u8>>)
     match (consumed, config.body_timeout) {
         (Some(consumed), _) => {
             *poisoned.lock().unwrap() = forwarded[consumed..].to_vec();
-            "200 OK"
+            application(config, request, forwarded.starts_with(b"0\r\n"))
         }
         (None, Some(timeout)) => {
             tokio::time::sleep(timeout).await;

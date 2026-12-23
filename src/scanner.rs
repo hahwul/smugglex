@@ -1650,9 +1650,9 @@ async fn send_plant(params: &PayloadCheckParams<'_>, request: &[u8]) -> Result<O
 }
 
 /// Whether the answer to a plant looks like a server turned it down. It has, and
-/// left nothing of it on a connection, if a request with the same body size and
-/// without the framing headers is not answered alike. A route that answers both
-/// this way objects to the body, and may well have read the plant as intended.
+/// left nothing of it on a connection, if ordinary requests with and without a
+/// body are not answered alike. A route that answers one of them this way objects
+/// to the body, and may well have read the plant as intended.
 fn looks_refused(status: Option<u16>) -> bool {
     status.is_none_or(|code| matches!(code, 400..=499 | 501))
 }
@@ -2235,12 +2235,13 @@ fn is_te_cl_check(check_name: &str) -> bool {
 }
 
 /// What a plant leaves on the back-end connection: the start of a request line.
-/// The next request turns it into `GET / GET /path HTTP/1.1`, which has too many
-/// parts. Servers refuse that themselves, whereas the unknown method `GGET` that a
-/// single letter makes is up to the application, and many do not look at it. A
-/// character that no method may have would be refused at once, with nothing left
-/// for the next request.
-const PLANT_RESIDUE: &[u8] = b"GET / ";
+/// The next request turns it into `GET / HGET /path HTTP/1.1`, which has no valid
+/// protocol version. Servers refuse that themselves, whereas the unknown method
+/// `GGET` that a single letter makes is up to the application, and many do not look
+/// at it. Without the `H`, nginx before 1.21.1 takes the rest for a path with
+/// spaces. Anything that is wrong by itself would be refused at once, with nothing
+/// left for the next request.
+const PLANT_RESIDUE: &[u8] = b"GET / H";
 
 /// Residue for a route that answers `400` anyway.
 const PLANT_RESIDUE_METHOD: &[u8] = b"G";
@@ -2319,8 +2320,9 @@ async fn attempt_second_request_desync(
     plants.retain(|plant| !session.is_header_reactive(&plant.request));
 
     let total = plants.len();
-    let mut ordinary_body = None;
-    let mut out_of_step = true;
+    // Answers to ordinary requests with a body as long as the plant's and without
+    // one. A back-end that reads chunks sees an empty body in the plant.
+    let mut ordinary: Option<[Option<u16>; 2]> = None;
     let mut unconfirmed = false;
     let mut found = None;
     for (position, plant) in plants.into_iter().enumerate() {
@@ -2347,25 +2349,31 @@ async fn attempt_second_request_desync(
         // `None` if the plant ran into the timeout.
         let mut answer = send().await;
         if answer.is_some_and(looks_refused) {
-            let ordinary = match ordinary_body {
+            let ordinary = match ordinary {
                 Some(known) => known,
                 None => {
-                    let request = build_control_request(&plant.request);
-                    let answer = send_plant(&payload_params, request.as_bytes()).await;
-                    *ordinary_body.insert(answer.ok().flatten())
+                    let head_end = find_bytes(&plant.request, b"\r\n\r\n").unwrap_or_default();
+                    let mut statuses = [None; 2];
+                    for (request, status) in [&plant.request[..], &plant.request[..head_end]]
+                        .iter()
+                        .zip(&mut statuses)
+                    {
+                        let request = build_control_request(request);
+                        let answer = send_plant(&payload_params, request.as_bytes()).await;
+                        *status = answer.ok().flatten();
+                    }
+                    // Those two may have run into what the plant left behind. The
+                    // plant itself may have been taken for the rest of a timing
+                    // probe, by a back-end that answered before it had the whole
+                    // body. Either way it takes another one.
+                    answer = send().await;
+                    *ordinary.insert(statuses)
                 }
             };
-            // A back-end that answered a timing probe before it had the whole body
-            // still waits for the rest, and takes the next request for it. That
-            // was the first plant, so it gets a second chance.
-            if out_of_step && answer != Some(ordinary) {
-                answer = send().await;
-            }
             if let Some(status) = answer
                 && looks_refused(status)
-                && status != ordinary
+                && !ordinary.contains(&status)
             {
-                out_of_step = false;
                 if session.record_probe(session::status_refusal(status, timing))
                     && session.confirm_block(params, timing).await
                 {
@@ -2374,7 +2382,6 @@ async fn attempt_second_request_desync(
                 continue;
             }
         }
-        out_of_step = false;
         let stalled = answer.is_none();
         match probe_second_request_desync(&payload_params, &plant.benign, timing).await {
             // A back-end that waits for the rest of a plant frames it by
@@ -2936,7 +2943,7 @@ mod tests {
         assert_eq!(indices, [1, 0], "in the order of the techniques");
         assert_eq!(
             plants[0].request,
-            te_request("11", &plain, b"0\r\n\r\nGET / ")
+            te_request("12", &plain, b"0\r\n\r\nGET / H")
         );
         assert_eq!(plants[0].benign, te_request("5", &plain, b"0\r\n\r\n"));
         assert!(second_request_plants(&payloads[..1], &techniques[..1], b"G").is_empty());

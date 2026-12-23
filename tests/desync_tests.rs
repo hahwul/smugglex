@@ -69,8 +69,9 @@ struct Config {
     /// with 400.
     rejects_blank_lines: bool,
     /// The front answers a request that follows one with a body with 502, as if the
-    /// back-end had hung up over that body.
-    breaks_after_body: bool,
+    /// back-end had hung up over that body. The n-th such answer has a longer page
+    /// than the others, as if it came from another front.
+    breaks_after_body: Option<usize>,
     /// The front answers a misspelled `Content-Length` with 400 and hangs up.
     refuses_misspelled: bool,
     /// The front ends the connection after every answer.
@@ -91,7 +92,7 @@ const SINGLE: Config = Config {
     gateway_limit: Duration::from_secs(20),
     site: Site::Ordinary,
     rejects_blank_lines: false,
-    breaks_after_body: false,
+    breaks_after_body: None,
     refuses_misspelled: false,
     closes: false,
     closes_on_error: false,
@@ -208,6 +209,8 @@ struct Target {
     port: u16,
     back_port: u16,
     connections: AtomicUsize,
+    /// Answers given because of [`Config::breaks_after_body`].
+    broken: AtomicUsize,
     /// Heads of all requests that the front recognized.
     requests: Mutex<Vec<String>>,
     /// The idle connection to the back-end, if there is one.
@@ -223,6 +226,7 @@ impl Target {
             port: front.local_addr().unwrap().port(),
             back_port: back.local_addr().unwrap().port(),
             connections: AtomicUsize::new(0),
+            broken: AtomicUsize::new(0),
             requests: Mutex::default(),
             upstream: Mutex::default(),
         });
@@ -264,12 +268,18 @@ impl Target {
             let filtered = config.filters_bodies && body.contains("HTTP/1.1");
             let away = response("404 Not Found", "?", "elsewhere");
             let blank = blank && config.rejects_blank_lines && config.back.is_none();
-            let broken = after_body && config.breaks_after_body;
+            let broken = config
+                .breaks_after_body
+                .filter(|_| after_body)
+                .map(|other| {
+                    let other = self.broken.fetch_add(1, Ordering::SeqCst) == other;
+                    "broken ".repeat(if other { 60 } else { 10 })
+                });
             after_body = !body.is_empty();
             let answer = match config.unrest {
                 _ if blank || poisoned || refused => response("400 Bad Request", "?", "refused"),
                 _ if filtered => response("406 Not Acceptable", "?", "refused"),
-                _ if broken => response("502 Bad Gateway", "?", "broken"),
+                _ if broken.is_some() => response("502 Bad Gateway", "?", &broken.unwrap()),
                 Unrest::BanAfter(limit, status) if request >= limit => {
                     response(status, "?", "banned")
                 }
@@ -546,15 +556,18 @@ async fn servers_that_reject_blank_lines_are_found() {
 /// without one does not.
 #[tokio::test]
 async fn back_end_that_hangs_up_over_a_body_is_clean() {
-    let target = Target::start(Config {
-        breaks_after_body: true,
-        ..SINGLE
-    })
-    .await;
-    let result = target.check().await;
-    assert!(!result.vulnerable, "{result:?}");
-    let differs = "cl0_control_differs:configured-method".to_string();
-    assert!(result.diagnostics.contains(&differs), "{result:?}");
+    // The third answer is the one to the first control.
+    for other_page in [usize::MAX, 2] {
+        let target = Target::start(Config {
+            breaks_after_body: Some(other_page),
+            ..SINGLE
+        })
+        .await;
+        let result = target.check().await;
+        assert!(!result.vulnerable, "{result:?}");
+        let differs = "cl0_control_differs:configured-method".to_string();
+        assert!(result.diagnostics.contains(&differs), "{result:?}");
+    }
 }
 
 /// The two misspelled cases end the connection, but the ones before them did not,
