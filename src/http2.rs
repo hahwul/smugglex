@@ -17,6 +17,7 @@
 //! A control carrying the same framing header, but with the body it promises,
 //! rules out a target that is simply slow for this shape.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -29,19 +30,21 @@ use crate::model::{CheckResult, Confidence};
 use crate::scanner::{MIN_DELAY_MS, TIMING_MULTIPLIER};
 
 /// HTTP/2 client connection preface (RFC 9113 §3.4).
-const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub(crate) const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 // Frame type codes.
 const FRAME_DATA: u8 = 0x0;
-const FRAME_HEADERS: u8 = 0x1;
-const FRAME_RST_STREAM: u8 = 0x3;
-const FRAME_SETTINGS: u8 = 0x4;
-const FRAME_GOAWAY: u8 = 0x7;
+pub(crate) const FRAME_HEADERS: u8 = 0x1;
+pub(crate) const FRAME_RST_STREAM: u8 = 0x3;
+pub(crate) const FRAME_SETTINGS: u8 = 0x4;
+pub(crate) const FRAME_PUSH_PROMISE: u8 = 0x5;
+pub(crate) const FRAME_GOAWAY: u8 = 0x7;
+pub(crate) const FRAME_CONTINUATION: u8 = 0x9;
 
 // Frame flags.
-const FLAG_ACK: u8 = 0x1;
-const FLAG_END_STREAM: u8 = 0x1;
-const FLAG_END_HEADERS: u8 = 0x4;
+pub(crate) const FLAG_ACK: u8 = 0x1;
+pub(crate) const FLAG_END_STREAM: u8 = 0x1;
+pub(crate) const FLAG_END_HEADERS: u8 = 0x4;
 // HEADERS-frame layout flags (RFC 9113 §6.2). When set, they prepend fields to
 // the frame payload *before* the HPACK header block, so the `:status` byte is
 // not at offset 0.
@@ -104,9 +107,155 @@ fn encode_field(out: &mut Vec<u8>, field: &HField) {
 
 // ----------------------------- HPACK decoding ------------------------------
 
-/// `:status` as an HPACK Huffman string. The code is canonical and the padding
-/// is fixed to ones (RFC 7541 §5.2), so the name has exactly one encoding.
-const HUFFMAN_STATUS_NAME: &[u8] = &[0xb8, 0x84, 0x8d, 0x36, 0xa3];
+/// The static table (RFC 7541 Appendix A); index 1 is the first entry.
+const STATIC_TABLE: [(&str, &str); 61] = [
+    (":authority", ""),
+    (":method", "GET"),
+    (":method", "POST"),
+    (":path", "/"),
+    (":path", "/index.html"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "200"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "304"),
+    (":status", "400"),
+    (":status", "404"),
+    (":status", "500"),
+    ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"),
+    ("accept-language", ""),
+    ("accept-ranges", ""),
+    ("accept", ""),
+    ("access-control-allow-origin", ""),
+    ("age", ""),
+    ("allow", ""),
+    ("authorization", ""),
+    ("cache-control", ""),
+    ("content-disposition", ""),
+    ("content-encoding", ""),
+    ("content-language", ""),
+    ("content-length", ""),
+    ("content-location", ""),
+    ("content-range", ""),
+    ("content-type", ""),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("expect", ""),
+    ("expires", ""),
+    ("from", ""),
+    ("host", ""),
+    ("if-match", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("if-range", ""),
+    ("if-unmodified-since", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("max-forwards", ""),
+    ("proxy-authenticate", ""),
+    ("proxy-authorization", ""),
+    ("range", ""),
+    ("referer", ""),
+    ("refresh", ""),
+    ("retry-after", ""),
+    ("server", ""),
+    ("set-cookie", ""),
+    ("strict-transport-security", ""),
+    ("transfer-encoding", ""),
+    ("user-agent", ""),
+    ("vary", ""),
+    ("via", ""),
+    ("www-authenticate", ""),
+];
+
+/// Code length in bits of every byte in the HPACK Huffman code (RFC 7541
+/// Appendix B). The code is canonical, so the lengths determine the codes.
+#[rustfmt::skip]
+const HUFFMAN_CODE_LENGTHS: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+];
+
+/// The longest Huffman code. Only EOS and three control bytes are longer than
+/// 28 bits.
+const HUFFMAN_MAX_LENGTH: usize = 30;
+
+/// Canonical decoding table: the bytes ordered by code, and for each code
+/// length how many codes there are.
+struct HuffmanTable {
+    counts: [u16; HUFFMAN_MAX_LENGTH + 1],
+    symbols: [u8; 256],
+}
+
+/// Built at compile time by a counting sort over the code lengths.
+static HUFFMAN: HuffmanTable = {
+    let mut counts = [0u16; HUFFMAN_MAX_LENGTH + 1];
+    let mut symbols = [0u8; 256];
+    let mut filled = 0;
+    let mut length = 1;
+    while length <= HUFFMAN_MAX_LENGTH {
+        let mut byte = 0;
+        while byte < 256 {
+            if HUFFMAN_CODE_LENGTHS[byte] as usize == length {
+                symbols[filled] = byte as u8;
+                filled += 1;
+                counts[length] += 1;
+            }
+            byte += 1;
+        }
+        length += 1;
+    }
+    HuffmanTable { counts, symbols }
+};
+
+/// Decode an HPACK Huffman string (RFC 7541 §5.2). `None` when it holds an
+/// unknown code (EOS included) or does not end in valid padding.
+fn decode_huffman(encoded: &[u8]) -> Option<Vec<u8>> {
+    // The shortest code has five bits.
+    let mut out = Vec::with_capacity(encoded.len() * 8 / 5);
+    // The bits of the current code, the first code of that length, and the
+    // number of shorter codes.
+    let (mut code, mut length, mut first, mut index) = (0u32, 0usize, 0u32, 0usize);
+    for bit in encoded
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |shift| u32::from(byte >> shift) & 1))
+    {
+        code = code << 1 | bit;
+        length += 1;
+        if length > HUFFMAN_MAX_LENGTH {
+            return None;
+        }
+        first <<= 1;
+        let count = u32::from(HUFFMAN.counts[length]);
+        if code - first < count {
+            out.push(HUFFMAN.symbols[index + (code - first) as usize]);
+            (code, length, first, index) = (0, 0, 0, 0);
+        } else {
+            first += count;
+            index += count as usize;
+        }
+    }
+    // What remains must be padding: under one byte, all ones.
+    (length < 8 && code == (1 << length) - 1).then_some(out)
+}
 
 /// Decode an HPACK integer (RFC 7541 §5.1) with an `n`-bit prefix, returning
 /// the value and the number of bytes consumed.
@@ -135,32 +284,23 @@ fn decode_hpack_string(buf: &[u8]) -> Option<(bool, &[u8], usize)> {
     Some((buf[0] & 0x80 != 0, buf.get(used..end)?, end))
 }
 
-/// Decode a Huffman-coded three-digit status. Only the digit codes of RFC 7541
-/// Appendix B are known: `0`-`2` are the 5-bit codes 0-2, `3`-`9` the 6-bit
-/// codes 25-31.
-fn decode_huffman_status(encoded: &[u8]) -> Option<u16> {
-    // Three 5- or 6-bit codes occupy 15 to 18 bits.
-    if !(2..=3).contains(&encoded.len()) {
+/// [`decode_hpack_string`] with the Huffman coding removed.
+fn decode_hpack_text(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let (huffman, encoded, used) = decode_hpack_string(buf)?;
+    let text = if huffman {
+        decode_huffman(encoded)?
+    } else {
+        encoded.to_vec()
+    };
+    Some((text, used))
+}
+
+/// Parse a three-digit status code.
+fn parse_status(value: &[u8]) -> Option<u16> {
+    let [b'1'..=b'9', b'0'..=b'9', b'0'..=b'9'] = value else {
         return None;
-    }
-    let bits = encoded
-        .iter()
-        .fold(0u32, |acc, byte| (acc << 8) | u32::from(*byte));
-    let mut left = encoded.len() * 8;
-    let mut status = 0u16;
-    for _ in 0..3 {
-        let peek = |width: usize| Some((bits >> left.checked_sub(width)?) & ((1 << width) - 1));
-        let (digit, width) = match (peek(5)?, peek(6)) {
-            (code @ 0..=2, _) => (code, 5),
-            (_, Some(code @ 25..=31)) => (code - 22, 6),
-            _ => return None,
-        };
-        left -= width;
-        status = status * 10 + digit as u16;
-    }
-    // What remains must be padding: under one byte, all ones.
-    let padding = (1u32 << left) - 1;
-    (left < 8 && bits & padding == padding).then_some(status)
+    };
+    std::str::from_utf8(value).ok()?.parse().ok()
 }
 
 /// Decode `:status` from the start of a response header block. Pseudo-headers
@@ -183,13 +323,8 @@ fn decode_status(mut block: &[u8]) -> Option<u16> {
     let mut rest = &block[used..];
     match name_index {
         0 => {
-            let (huffman, name, used) = decode_hpack_string(rest)?;
-            let expected = if huffman {
-                HUFFMAN_STATUS_NAME
-            } else {
-                b":status"
-            };
-            if name != expected {
+            let (name, used) = decode_hpack_text(rest)?;
+            if name != b":status" {
                 return None;
             }
             rest = &rest[used..];
@@ -197,45 +332,154 @@ fn decode_status(mut block: &[u8]) -> Option<u16> {
         8..=14 => {} // the static table's `:status` entries
         _ => return None,
     }
-    let (huffman, value, _) = decode_hpack_string(rest)?;
-    let status = if huffman {
-        decode_huffman_status(value)?
-    } else if value.len() == 3 && value.iter().all(u8::is_ascii_digit) {
-        value
-            .iter()
-            .fold(0, |acc, digit| acc * 10 + u16::from(digit - b'0'))
-    } else {
-        return None;
-    };
-    (status >= 100).then_some(status)
+    parse_status(&decode_hpack_text(rest)?.0)
+}
+
+/// Dynamic table size a decoder starts with (SETTINGS_HEADER_TABLE_SIZE default).
+const HPACK_TABLE_SIZE: usize = 4096;
+
+/// Bookkeeping size HPACK adds to every table entry (RFC 7541 §4.1).
+const HPACK_ENTRY_OVERHEAD: usize = 32;
+
+/// Upper bound on one decoded header list. A single byte can reference a table
+/// entry of 4 KiB, so a small block could otherwise expand without limit.
+const MAX_HEADER_LIST_BYTES: usize = 256 * 1024;
+
+/// Full HPACK decoder. It keeps the dynamic table, so every header block of a
+/// connection has to pass through it, in order. [`decode_status`] is enough when
+/// only the first response of a connection matters.
+pub(crate) struct HpackDecoder {
+    /// Newest entry first, as the index space counts them.
+    dynamic: VecDeque<(Vec<u8>, Vec<u8>)>,
+    size: usize,
+    capacity: usize,
+}
+
+impl HpackDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            dynamic: VecDeque::new(),
+            size: 0,
+            capacity: HPACK_TABLE_SIZE,
+        }
+    }
+
+    /// Decode one complete header block into `(name, value)` pairs. `None` on
+    /// malformed input, after which the connection state is lost.
+    pub(crate) fn decode(&mut self, mut block: &[u8]) -> Option<Vec<(String, String)>> {
+        let mut fields = Vec::new();
+        let mut list_bytes = 0;
+        while let Some(&first) = block.first() {
+            // Dynamic table size update.
+            if first & 0xe0 == 0x20 {
+                let (capacity, used) = decode_hpack_int(block, 5)?;
+                if capacity > HPACK_TABLE_SIZE {
+                    return None;
+                }
+                self.capacity = capacity;
+                self.evict(0);
+                block = &block[used..];
+                continue;
+            }
+            let (name, value) = if first & 0x80 != 0 {
+                let (index, used) = decode_hpack_int(block, 7)?;
+                block = &block[used..];
+                self.entry(index)?
+            } else {
+                let indexed = first & 0x40 != 0;
+                let (index, used) = decode_hpack_int(block, if indexed { 6 } else { 4 })?;
+                block = &block[used..];
+                let name = if index == 0 {
+                    let (name, used) = decode_hpack_text(block)?;
+                    block = &block[used..];
+                    name
+                } else {
+                    self.entry(index)?.0
+                };
+                let (value, used) = decode_hpack_text(block)?;
+                block = &block[used..];
+                if indexed {
+                    self.insert(name.clone(), value.clone());
+                }
+                (name, value)
+            };
+            list_bytes += name.len() + value.len() + HPACK_ENTRY_OVERHEAD;
+            if list_bytes > MAX_HEADER_LIST_BYTES {
+                return None;
+            }
+            fields.push((
+                String::from_utf8_lossy(&name).into_owned(),
+                String::from_utf8_lossy(&value).into_owned(),
+            ));
+        }
+        Some(fields)
+    }
+
+    /// Entry of the combined index space: the static table, then the dynamic one.
+    fn entry(&self, index: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        let index = index.checked_sub(1)?;
+        match STATIC_TABLE.get(index) {
+            Some((name, value)) => Some((name.as_bytes().to_vec(), value.as_bytes().to_vec())),
+            None => self.dynamic.get(index - STATIC_TABLE.len()).cloned(),
+        }
+    }
+
+    /// Add an entry. One that is larger than the whole table empties it and is
+    /// not stored, which is not an error (RFC 7541 §4.4).
+    fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
+        let size = name.len() + value.len() + HPACK_ENTRY_OVERHEAD;
+        self.evict(size);
+        if size <= self.capacity {
+            self.size += size;
+            self.dynamic.push_front((name, value));
+        }
+    }
+
+    /// Drop the oldest entries until `incoming` more bytes fit.
+    fn evict(&mut self, incoming: usize) {
+        while self.size + incoming > self.capacity {
+            let Some((name, value)) = self.dynamic.pop_back() else {
+                break;
+            };
+            self.size -= name.len() + value.len() + HPACK_ENTRY_OVERHEAD;
+        }
+    }
+}
+
+/// `:status` of a decoded response header list.
+pub(crate) fn status_field(fields: &[(String, String)]) -> Option<u16> {
+    let (_, value) = fields.iter().find(|(name, _)| name == ":status")?;
+    parse_status(value.as_bytes())
 }
 
 /// A regular HTTP/2 header supplied by the caller or generated by a probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct H2Header {
-    name: String,
-    value: String,
+pub(crate) struct H2Header {
+    pub(crate) name: String,
+    pub(crate) value: String,
 }
 
 /// Describes the request smugglex sends over HTTP/2, including malformed shapes.
-struct H2Request<'a> {
+pub(crate) struct H2Request<'a> {
     /// `:method` value.
-    method: &'a str,
+    pub(crate) method: &'a str,
+    /// `:scheme` value, `http` or `https`.
+    pub(crate) scheme: &'a str,
     /// `:authority` value (the Host).
-    authority: &'a str,
+    pub(crate) authority: &'a str,
     /// `:path` value.
-    path: &'a str,
+    pub(crate) path: &'a str,
     /// Extra regular headers (name, value). Values may contain bytes a
     /// compliant H2 stack would reject — that is the point.
-    extra: Vec<H2Header>,
+    pub(crate) extra: Vec<H2Header>,
     /// Optional `content-length` header value, sent verbatim even when it lies
     /// about the body.
-    content_length: Option<&'a str>,
+    pub(crate) content_length: Option<&'a str>,
     /// Body bytes sent in a DATA frame (empty = no DATA frame).
-    body: &'a [u8],
+    pub(crate) body: &'a [u8],
 }
 
-fn parse_extra_headers(custom_headers: &[String], cookies: &[String]) -> Vec<H2Header> {
+pub(crate) fn parse_extra_headers(custom_headers: &[String], cookies: &[String]) -> Vec<H2Header> {
     let mut headers = custom_headers
         .iter()
         .filter_map(|header| {
@@ -261,7 +505,7 @@ fn parse_extra_headers(custom_headers: &[String], cookies: &[String]) -> Vec<H2H
 }
 
 impl H2Request<'_> {
-    fn header_block(&self) -> Vec<u8> {
+    pub(crate) fn header_block(&self) -> Vec<u8> {
         let mut b = Vec::new();
         // Pseudo-headers first.
         match self.method {
@@ -269,7 +513,8 @@ impl H2Request<'_> {
             "POST" => encode_field(&mut b, &HField::Indexed(3)),
             m => encode_field(&mut b, &HField::NamedValue(2, m.as_bytes())),
         }
-        encode_field(&mut b, &HField::Indexed(7)); // :scheme https
+        let scheme = if self.scheme == "http" { 6 } else { 7 };
+        encode_field(&mut b, &HField::Indexed(scheme));
         if self.path == "/" {
             encode_field(&mut b, &HField::Indexed(4));
         } else {
@@ -302,7 +547,13 @@ fn validate_frame_payload_len(len: usize) -> Result<()> {
     Ok(())
 }
 
-fn put_frame(out: &mut Vec<u8>, ftype: u8, flags: u8, stream: u32, payload: &[u8]) -> Result<()> {
+pub(crate) fn put_frame(
+    out: &mut Vec<u8>,
+    ftype: u8,
+    flags: u8,
+    stream: u32,
+    payload: &[u8],
+) -> Result<()> {
     let len = payload.len();
     // The frame length field is 24 bits. Reject an oversized caller-supplied
     // header or body instead of silently truncating into a corrupt frame in
@@ -349,7 +600,7 @@ fn headers_block_offset(flags: u8) -> usize {
 /// Return the HPACK block after the optional HEADERS-frame prefix and padding.
 /// A malformed pad length must not make the padding bytes look like header
 /// fields or cause a status byte beyond the payload to be read.
-fn headers_block(payload: &[u8], flags: u8) -> Option<&[u8]> {
+pub(crate) fn headers_block(payload: &[u8], flags: u8) -> Option<&[u8]> {
     let padding = if flags & FLAG_PADDED != 0 {
         usize::from(*payload.first()?)
     } else {
@@ -357,7 +608,7 @@ fn headers_block(payload: &[u8], flags: u8) -> Option<&[u8]> {
     };
     let offset = headers_block_offset(flags);
     let end = payload.len().checked_sub(padding)?;
-    (offset <= end).then_some(&payload[offset..end])
+    payload.get(offset..end)
 }
 
 /// Decode the response `:status` from a HEADERS frame payload, honoring the
@@ -471,6 +722,49 @@ async fn h2_probe(
 /// tiny; 1 MiB is a generous ceiling.
 const MAX_FRAME_BYTES: usize = 1 << 20;
 
+/// Size of a frame header.
+pub(crate) const FRAME_HEADER_BYTES: usize = 9;
+
+/// One complete frame at the front of a receive buffer.
+pub(crate) struct Frame<'a> {
+    pub(crate) ftype: u8,
+    pub(crate) flags: u8,
+    pub(crate) stream_id: u32,
+    pub(crate) payload: &'a [u8],
+}
+
+/// Result of looking for a frame at the front of a receive buffer.
+pub(crate) enum FrameParse<'a> {
+    Frame(Frame<'a>),
+    /// The frame has not fully arrived yet.
+    Incomplete,
+    /// The declared length exceeds [`MAX_FRAME_BYTES`].
+    Oversized,
+}
+
+/// Read the frame at the front of `buf`. The header is only read once all of it
+/// arrived and the payload is only sliced once all of it did, so a hostile
+/// length field can never index out of bounds.
+pub(crate) fn parse_frame(buf: &[u8]) -> FrameParse<'_> {
+    let Some((header, rest)) = buf.split_first_chunk::<FRAME_HEADER_BYTES>() else {
+        return FrameParse::Incomplete;
+    };
+    let [l0, l1, l2, ftype, flags, s0, s1, s2, s3] = *header;
+    let length = u32::from_be_bytes([0, l0, l1, l2]) as usize;
+    if length > MAX_FRAME_BYTES {
+        return FrameParse::Oversized;
+    }
+    match rest.get(..length) {
+        Some(payload) => FrameParse::Frame(Frame {
+            ftype,
+            flags,
+            stream_id: u32::from_be_bytes([s0 & 0x7f, s1, s2, s3]),
+            payload,
+        }),
+        None => FrameParse::Incomplete,
+    }
+}
+
 /// Outcome of scanning the accumulation buffer for a decisive frame.
 enum FrameScan {
     /// A terminal frame (response HEADERS / RST / GOAWAY, or an oversized frame)
@@ -488,12 +782,8 @@ enum FrameScan {
     },
 }
 
-/// Pure frame-boundary scan over the accumulation buffer. Reads the 24-bit
-/// length, type, flags and stream id of each fully-buffered frame and decides
-/// the probe outcome. Bounds are fully checked (`acc.len() >= i + 9` before
-/// reading a header, `acc.len() >= i + 9 + flen` before slicing the payload),
-/// so a hostile length field can never index out of bounds; an oversized
-/// declared length is rejected via [`MAX_FRAME_BYTES`].
+/// Pure scan over the accumulation buffer: walks the fully received frames and
+/// decides the probe outcome.
 fn scan_frames(acc: &[u8]) -> FrameScan {
     let terminal = |responded: bool, status: Option<u16>, reset: bool| H2Outcome {
         responded,
@@ -503,21 +793,22 @@ fn scan_frames(acc: &[u8]) -> FrameScan {
     };
     let mut i = 0;
     let mut send_settings_ack = false;
-    while acc.len() >= i + 9 {
-        let flen = ((acc[i] as usize) << 16) | ((acc[i + 1] as usize) << 8) | acc[i + 2] as usize;
-        let ftype = acc[i + 3];
-        let flags = acc[i + 4];
-        let stream_id = u32::from_be_bytes([acc[i + 5] & 0x7f, acc[i + 6], acc[i + 7], acc[i + 8]]);
-        if flen > MAX_FRAME_BYTES {
-            return FrameScan::Outcome {
-                outcome: terminal(false, None, true),
-                send_settings_ack,
-            };
-        }
-        if acc.len() < i + 9 + flen {
-            break; // frame body not fully received yet
-        }
-        let payload = &acc[i + 9..i + 9 + flen];
+    loop {
+        let Frame {
+            ftype,
+            flags,
+            stream_id,
+            payload,
+        } = match parse_frame(&acc[i..]) {
+            FrameParse::Frame(frame) => frame,
+            FrameParse::Incomplete => break,
+            FrameParse::Oversized => {
+                return FrameScan::Outcome {
+                    outcome: terminal(false, None, true),
+                    send_settings_ack,
+                };
+            }
+        };
 
         if ftype == FRAME_SETTINGS && flags & FLAG_ACK == 0 {
             send_settings_ack = true;
@@ -539,7 +830,7 @@ fn scan_frames(acc: &[u8]) -> FrameScan {
                 send_settings_ack,
             };
         }
-        i += 9 + flen;
+        i += FRAME_HEADER_BYTES + payload.len();
     }
     FrameScan::NeedMore {
         consumed: i,
@@ -681,6 +972,7 @@ fn downgrade_shapes<'a>(
             }));
             H2Request {
                 method,
+                scheme: "https",
                 authority,
                 path,
                 extra,
@@ -814,6 +1106,7 @@ async fn run_with_probe(params: H2DowngradeParams<'_>, mut probe: impl Probe) ->
     // cookies are included so authenticated virtual routes are tested.
     let baseline = H2Request {
         method: "GET",
+        scheme: "https",
         authority,
         path,
         extra: extra_headers.clone(),
@@ -950,6 +1243,7 @@ mod tests {
     fn req(method: &'static str, cl: Option<&'static str>) -> H2Request<'static> {
         H2Request {
             method,
+            scheme: "https",
             authority: "h.test",
             path: "/",
             extra: Vec::new(),
@@ -1013,6 +1307,7 @@ mod tests {
     fn header_block_new_name_for_transfer_encoding() {
         let r = H2Request {
             method: "POST",
+            scheme: "https",
             authority: "h.test",
             path: "/",
             extra: vec![H2Header {
@@ -1130,6 +1425,7 @@ mod tests {
 
         let req = H2Request {
             method: "GET",
+            scheme: "https",
             authority: "127.0.0.1",
             path: "/",
             extra: Vec::new(),
@@ -1226,6 +1522,12 @@ mod tests {
         // A truncated PADDED frame whose payload is too short for the declared
         // prefix must not panic; it just yields no status (still `responded`).
         assert_eq!(headers_status(&[0x02], FLAG_PADDED | FLAG_PRIORITY), None);
+        // The prefix is longer than what the padding leaves.
+        assert_eq!(headers_status(&[0x01, 0x88, 0x00], FLAG_PRIORITY), None);
+        assert_eq!(
+            headers_status(&[0x00, 0x88], FLAG_PADDED | FLAG_PRIORITY),
+            None
+        );
     }
 
     #[test]
@@ -1328,6 +1630,9 @@ mod tests {
     }
 
     // ------------------------- `:status` decoding --------------------------
+
+    /// `:status` as an HPACK Huffman string.
+    const HUFFMAN_STATUS_NAME: &[u8] = &[0xb8, 0x84, 0x8d, 0x36, 0xa3];
 
     /// HPACK Huffman string for a string of digits (codes from RFC 7541 App. B).
     fn huffman_digits(digits: &str) -> Vec<u8> {
@@ -1467,6 +1772,177 @@ mod tests {
                 assert!((100..=999).contains(&status));
             }
         }
+    }
+
+    // --------------------------- full HPACK decoder --------------------------
+
+    fn hex(text: &str) -> Vec<u8> {
+        let digits: String = text.split_whitespace().collect();
+        (0..digits.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn pairs(fields: &[(String, String)]) -> Vec<(&str, &str)> {
+        fields
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn huffman_code_is_complete() {
+        // Kraft's equality, with the 30 bits of EOS.
+        let sum: u32 = HUFFMAN_CODE_LENGTHS
+            .iter()
+            .chain(&[30])
+            .map(|length| 1 << (30 - length))
+            .sum();
+        assert_eq!(sum, 1 << 30);
+        assert_eq!(
+            decode_huffman(&hex("f1e3 c2e5 f23a 6ba0 ab90 f4ff")).as_deref(),
+            Some(&b"www.example.com"[..])
+        );
+        // The longest codes: \n, \r and 0x16 with 30 bits, then padding.
+        let encoded = hex("ffff fff3 ffff ffdf ffff ffbf");
+        assert_eq!(decode_huffman(&encoded).as_deref(), Some(&b"\n\r\x16"[..]));
+        // EOS inside a string and a whole byte of padding are errors.
+        assert_eq!(decode_huffman(&[0xff, 0xff, 0xff, 0xff]), None);
+        assert_eq!(decode_huffman(&[0x1f, 0xff]), None);
+        assert_eq!(decode_huffman(&[]).as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn decoder_follows_the_dynamic_table() {
+        // RFC 7541 C.6: three responses on one connection, table size 256.
+        let mut decoder = HpackDecoder::new();
+        decoder.capacity = 256;
+        let first = hex(
+            "4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81
+             66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3",
+        );
+        let date = "Mon, 21 Oct 2013 20:13:21 GMT";
+        let location = ("location", "https://www.example.com");
+        assert_eq!(
+            pairs(&decoder.decode(&first).unwrap()),
+            [
+                (":status", "302"),
+                ("cache-control", "private"),
+                ("date", date),
+                location
+            ]
+        );
+        assert_eq!((decoder.dynamic.len(), decoder.size), (4, 222));
+        assert_eq!(
+            pairs(&decoder.decode(&hex("4883 640e ffc1 c0bf")).unwrap()),
+            [
+                (":status", "307"),
+                ("cache-control", "private"),
+                ("date", date),
+                location
+            ]
+        );
+        assert_eq!((decoder.dynamic.len(), decoder.size), (4, 222));
+        let third = hex(
+            "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a
+             839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27
+             0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07",
+        );
+        let cookie = "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1";
+        assert_eq!(
+            pairs(&decoder.decode(&third).unwrap()),
+            [
+                (":status", "200"),
+                ("cache-control", "private"),
+                ("date", "Mon, 21 Oct 2013 20:13:22 GMT"),
+                location,
+                ("content-encoding", "gzip"),
+                ("set-cookie", cookie),
+            ]
+        );
+        assert_eq!((decoder.dynamic.len(), decoder.size), (3, 215));
+    }
+
+    #[test]
+    fn decoder_applies_table_size_updates() {
+        let mut decoder = HpackDecoder::new();
+        decoder.decode(b"\x40\x01a\x011\x40\x01b\x012").unwrap();
+        assert_eq!(
+            pairs(&decoder.decode(&[0xbf, 0xbe]).unwrap()),
+            [("a", "1"), ("b", "2")]
+        );
+        // Room for one entry (34 bytes): the older one goes.
+        assert_eq!(
+            pairs(&decoder.decode(&[0x3f, 0x03, 0xbe]).unwrap()),
+            [("b", "2")]
+        );
+        assert_eq!(decoder.decode(&[0xbf]), None);
+        // An entry larger than the table empties it and is still a field.
+        let fields = decoder.decode(b"\x40\x01c\x0233").unwrap();
+        assert_eq!(pairs(&fields), [("c", "33")]);
+        assert_eq!((decoder.dynamic.len(), decoder.size), (0, 0));
+        // 4097 exceeds what this client allows.
+        assert_eq!(decoder.decode(&[0x3f, 0xe2, 0x1f]), None);
+    }
+
+    #[test]
+    fn decoder_rejects_malformed_blocks() {
+        for block in [
+            &[0x80][..],                           // index 0
+            &[0xbe],                               // empty dynamic table
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // unterminated index
+            &[0x40, 0x01],                         // name cut off
+            &[0x40, 0x01, b'a', 0x7f, 0xff],       // value length cut off
+            &[0x40, 0x81, 0x00],                   // bad Huffman padding
+        ] {
+            assert_eq!(HpackDecoder::new().decode(block), None, "{block:02x?}");
+        }
+    }
+
+    #[test]
+    fn decoder_limits_the_expanded_list() {
+        // A 4 KB entry, referenced by one byte each.
+        let mut block = vec![0x40, 0x01, b'a', 0x7f, 0x81, 0x1e];
+        block.extend(vec![b'x'; 127 + 0x81 - 0x80 + (0x1e << 7)]);
+        block.extend(vec![0xbe; 60]);
+        assert!(HpackDecoder::new().decode(&block).is_some());
+        block.extend(vec![0xbe; 60_000]);
+        assert_eq!(HpackDecoder::new().decode(&block), None);
+    }
+
+    #[test]
+    fn decoder_never_panics() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut decoder = HpackDecoder::new();
+        for round in 0..200_000usize {
+            let mut block = [0u8; 24];
+            for byte in &mut block {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            let _ = decoder.decode(&block[..round % 25]);
+            assert!(decoder.size <= decoder.capacity);
+        }
+    }
+
+    #[test]
+    fn parse_frame_handles_every_truncation() {
+        let mut frame = Vec::new();
+        put_frame(&mut frame, FRAME_HEADERS, 0x5, 3, &[0x88, 1, 2]).unwrap();
+        for end in 0..frame.len() {
+            assert!(matches!(parse_frame(&frame[..end]), FrameParse::Incomplete));
+        }
+        frame.push(0xff);
+        let FrameParse::Frame(parsed) = parse_frame(&frame) else {
+            panic!("the frame is complete");
+        };
+        assert_eq!((parsed.ftype, parsed.flags), (FRAME_HEADERS, 0x5));
+        assert_eq!((parsed.stream_id, parsed.payload), (3, &[0x88, 1, 2][..]));
+        let oversized = [0xff, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(parse_frame(&oversized), FrameParse::Oversized));
     }
 
     #[test]

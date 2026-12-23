@@ -30,6 +30,7 @@ smugglex is Rust-powered HTTP Request Smuggling Scanner. It's designed for secur
    - Timing-based detection (TIMING_MULTIPLIER, MIN_DELAY_MS)
    - Progress tracking during scans
    - Export functionality for vulnerable payloads
+   - `scanner/session.rs`: what the checks of one target share (baseline, confirmed direction, block detection)
 
 4. **src/payloads/** - Attack payload generation, split by attack family
    - `get_cl_te_payloads()` - CL.TE attack payloads
@@ -45,25 +46,27 @@ smugglex is Rust-powered HTTP Request Smuggling Scanner. It's designed for secur
 
 6. **src/http2.rs** - HTTP/2 protocol probes and downgrade detection
 
-7. **src/desync.rs** and **src/parser.rs** - Same-connection CL.0/0.CL probes and differential parser checks
+7. **src/h2c.rs** - h2c upgrade check: follows a 101 into the HTTP/2 connection and proves the tunnel
 
-8. **src/raw_request.rs** - Parsing captured request templates
+8. **src/desync.rs** and **src/parser.rs** - Same-connection CL.0/0.CL probes and differential parser checks
 
-9. **src/output.rs** - Human and machine-readable result output
+9. **src/raw_request.rs** - Parsing captured request templates
 
-10. **src/fingerprint.rs** - Proxy/server fingerprinting and check ordering
+10. **src/output.rs** - Human and machine-readable result output
 
-11. **src/exploit/** - Optional follow-up exploit probes
+11. **src/fingerprint.rs** - Proxy/server fingerprinting and check ordering
 
-12. **src/model.rs** - Data structures
+12. **src/exploit/** - Optional follow-up exploit probes
+
+13. **src/model.rs** - Data structures
    - `CheckResult` - Individual vulnerability check results
    - `ScanResults` - Overall scan results container
 
-13. **src/error.rs** - Error handling
+14. **src/error.rs** - Error handling
    - Custom `SmugglexError` enum
    - Replaces generic `Box<dyn Error>` for better error types
 
-14. **src/utils.rs** - Utility functions
+15. **src/utils.rs** - Utility functions
    - Logging functions with color support
    - Cookie fetching functionality
    - Payload export functionality
@@ -80,7 +83,7 @@ Front-end uses Transfer-Encoding, back-end uses Content-Length. Remaining data i
 Both servers support Transfer-Encoding but one can be tricked with obfuscation (30+ variations).
 
 ### H2C (HTTP/2 Cleartext Smuggling)
-Exploits HTTP/1.1 to HTTP/2 upgrade mechanisms with 20+ payload variations.
+Exploits front-ends that forward `Upgrade: h2c`. Six upgrade variants (ten with `--thorough`); a finding requires an HTTP/2 answer inside the tunnel.
 
 ### H2 (HTTP/2 Protocol Smuggling)
 Exploits HTTP/2 protocol-level features during protocol translation with 25+ attack vectors.
@@ -222,7 +225,7 @@ pub fn get_attack_payloads(
 
 ### Running a Check
 ```rust
-let result = run_checks_for_type(CheckParams {
+let result = run_checks_for_type_in_session(CheckParams {
     pb: &pb,
     check_name: "CHECK_NAME",
     host,
@@ -237,7 +240,7 @@ let result = run_checks_for_type(CheckParams {
     total_checks,
     delay,
     baseline_count,
-}).await?;
+}, &mut session).await?; // one ScanSession per target
 ```
 
 ## Building and Testing

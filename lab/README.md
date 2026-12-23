@@ -8,7 +8,7 @@ pipeline.
 | Program | Question it answers | Targets |
 |---------|---------------------|---------|
 | [`validate.cr`](validate.cr) | Does the `cl-te` check reach the right verdict **through the intended signal**? | 20 scripted backends, one per detection pathway |
-| [`bench.cr`](bench.cr) | Does a **default scan** report the right check type, and **how many requests** does it cost? | 13 servers, including real two-tier chains and TLS HTTP/2 |
+| [`bench.cr`](bench.cr) | Does a **default scan** report the right check type, and **how many requests** does it cost? | 16 servers, including real two-tier chains, h2c tunnels and TLS HTTP/2 |
 
 [`support.cr`](support.cr) holds what both share. For a chain to scan by hand,
 see [`desync/`](desync/README.md).
@@ -30,7 +30,7 @@ SMUGGLEX=/path/to/smugglex crystal run lab/bench.cr
 
 Everything runs in parallel on ephemeral `127.0.0.1` ports, about a minute per
 program. The `openssl` command must be available for `bench.cr`: it creates a
-throwaway certificate for the HTTP/2 targets, which is deleted once loaded.
+throwaway certificate for the TLS targets, which is deleted once loaded.
 
 | Exit status | Meaning |
 |---|---|
@@ -184,7 +184,10 @@ to count requests instead.
 | `cl_only` | Single server that ignores `Transfer-Encoding` | | anything |
 | `waf_ban` | Answers 403 to everything after 60 requests that carry both framing headers | | anything |
 | `waf_tarpit` | Never answers a request that carries both framing headers | | anything |
-| `h2c_101` | Answers 101 to `Upgrade: h2c` | `h2c` *(known gap)* | anything else is shown only |
+| `h2c_native` | Single server that supports h2c itself | *(note `h2c_upgrade_accepted`)* | anything |
+| `h2c_101` | Answers 101 to `Upgrade: h2c`, then nothing | *(note `h2c_101_without_tunnel`)* | anything |
+| `h2c_tunnel` | Front-end that forwards `Upgrade: h2c` to an h2c back-end | `h2c` | `cl-te`, `te-cl`, `te-te`, `cl-edge` |
+| `h2c_tls` | Same, behind TLS | `h2c` | |
 | `clte` | CL front-end → TE back-end | `cl-te` | `te-cl` |
 | `tecl` | TE front-end → CL back-end | `te-cl` | `cl-te` |
 | `clte_obf` | CL.TE, but only via `Transfer-Encoding : chunked` | `cl-te` | `te-cl` |
@@ -194,15 +197,19 @@ to count requests instead.
 
 The chains are real: the front-end parses, frames and forwards each request over
 one pooled upstream connection, and answers 504 after 2 s without a response.
-The HTTP/2 targets are scanned with `-k -c h2-downgrade`.
+The TLS targets are scanned with `-k` and only the check they are about
+(`-c h2-downgrade` or `-c h2c`). A *note* is a diagnostic that has to be in the
+report: it shows that the target was clean for the right reason.
 
 ## Reading the table
 
 ```
 Target         Conns   Max Unique      Body   Secs  Verdict Detail
-clte             124   160     53    108KiB   40.5  PASS
-    found cl-te (payload 0): status_504, timing_anomaly:125.6x, extreme_timing, direction:CL.TE, aligned_control_fast:3/3, delay_vs_control:2003ms
+clte              28    70     15   24.4KiB    8.2  PASS
+    found cl-te (payload 0): status_504, timing_anomaly:250.2x, extreme_timing, direction:CL.TE, aligned_control_fast:3/3, delay_vs_control:1998ms
     note  te-cl: skipped:cl_te_confirmed
+    note  te-te: skipped:cl_te_confirmed
+    note  cl-edge: skipped_payloads:cl_te_confirmed=25
 ```
 
 | Column | Meaning |

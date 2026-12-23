@@ -27,7 +27,7 @@ POST / HTTP/1.1
 ────────────────────────────────────────────────────────────
 ```
 
-When nothing is found, smugglex logs `smuggling found 0 vulnerabilities`.
+When nothing is found, smugglex logs `smuggling found 0 vulnerabilities`. If the target blocked the scan, it logs a warning that the scan is incomplete instead.
 
 ## JSON (Machine Readable)
 
@@ -64,6 +64,25 @@ In JSON mode, stdout contains only the JSON report. Every report has a `results`
   }
 }
 ```
+
+### Diagnostics
+
+A check without a finding is not always a clean result. The `diagnostics` array of each check says what was left out:
+
+| Diagnostic | Meaning |
+|------------|---------|
+| `blocked_or_rate_limited` | The target stopped answering ordinary requests as before while this check was running. The check is incomplete |
+| `skipped:blocked_or_rate_limited` | The check did not run because an earlier one was blocked |
+| `skipped:cl_te_confirmed`, `skipped:te_cl_confirmed` | The check did not run because all its payloads would repeat a confirmed finding or corrupt other users' requests |
+| `skipped_payloads:cl_te_confirmed=N`, `skipped_payloads:te_cl_confirmed=N` | `N` payloads were left out for the same reason |
+| `early_termination:header_reactive_stall` | The target stalls on the `Transfer-Encoding` header itself, so the check stopped sending payloads with that header |
+| `skipped_payloads:header_reactive=N` | `N` payloads were left out because their `Transfer-Encoding` line already stalled that way in an earlier check |
+| `skipped:header_reactive` | The check did not run because that applies to all its payloads |
+| `target_state_changed` | The target's answers changed during the second-request probe of `cl-te`, with or without a planted byte |
+
+A skipped check has the `normal_status` value `SKIPPED`.
+
+smugglex suspects a block after five refused probes in a row: the same `403`, `429` or `503`, or a failed connection. It then repeats an ordinary request, twice if needed. Only when that is not answered as before either does the scan of this target stop. Findings made before the block stay in the report, and a blocked scan alone does not change the exit code.
 
 Use `-o` to save a copy of the report to a file.
 

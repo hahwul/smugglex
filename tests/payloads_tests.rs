@@ -956,270 +956,85 @@ fn test_te_header_variations_count() {
 
 // ========== H2C Smuggling Tests ==========
 
-#[test]
-fn test_h2c_payloads_generation() {
-    let payloads = get_h2c_payloads("/", "example.com", "GET", &[], &[]);
-    assert!(!payloads.is_empty(), "H2C payloads should not be empty");
+const H2C_SETTINGS: &str = "AAMAAABkAARAAAAAAAIAAAAA";
 
-    // Should have multiple variations
-    assert!(
-        payloads.len() >= 20,
-        "Expected at least 20 H2C payloads, got {}",
-        payloads.len()
+/// The `(Connection, Upgrade, HTTP2-Settings)` header lines of an upgrade request.
+fn upgrade_lines(payload: &str) -> Vec<&str> {
+    payload
+        .lines()
+        .filter(|line| {
+            let line = line.to_lowercase();
+            ["connection", "upgrade", "http2-settings"]
+                .iter()
+                .any(|name| line.starts_with(name))
+        })
+        .collect()
+}
+
+#[test]
+fn test_h2c_core_variants() {
+    let payloads = get_h2c_payloads_for(PayloadTier::Core, "/", "example.com", "POST", &[], &[]);
+    let settings = format!("HTTP2-Settings: {H2C_SETTINGS}");
+    let lowercase = format!("http2-settings: {H2C_SETTINGS}");
+    let both = "Connection: Upgrade, HTTP2-Settings";
+    let variants: Vec<Vec<&str>> = payloads.iter().map(|p| upgrade_lines(p)).collect();
+    assert_eq!(
+        variants,
+        [
+            vec![both, "Upgrade: h2c", &settings],
+            vec!["Connection: Upgrade", "Upgrade: h2c", &settings],
+            vec!["Connection: Upgrade", "Upgrade: h2c"],
+            vec![
+                "Connection: Upgrade, http2-settings",
+                "Upgrade: h2c",
+                &lowercase
+            ],
+            vec![both, "Upgrade: H2C", &settings],
+            vec![both, "Upgrade: websocket, h2c", &settings],
+        ]
     );
 }
 
 #[test]
-fn test_h2c_basic_payload_structure() {
-    let payloads = get_h2c_payloads("/test", "example.com", "GET", &[], &[]);
-    let payload = &payloads[0];
+fn test_h2c_full_tier_extends_the_core_tier() {
+    let args = ("/", "example.com", "POST");
+    let core = get_h2c_payloads_for(PayloadTier::Core, args.0, args.1, args.2, &[], &[]);
+    let full = get_h2c_payloads_for(PayloadTier::Full, args.0, args.1, args.2, &[], &[]);
+    assert_eq!(full[..core.len()], core);
+    assert!(full.len() > core.len());
+    assert_eq!(full, get_h2c_payloads(args.0, args.1, args.2, &[], &[]));
 
-    // Check for basic H2C upgrade headers
-    assert!(
-        payload.contains("Upgrade: h2c"),
-        "Missing Upgrade: h2c header"
-    );
-    assert!(
-        payload.contains("Connection: Upgrade"),
-        "Missing Connection: Upgrade header"
-    );
-    assert!(
-        payload.contains("HTTP2-Settings:"),
-        "Missing HTTP2-Settings header"
-    );
-    assert!(
-        payload.starts_with("GET /test HTTP/1.1"),
-        "Should start with correct request line"
-    );
-    assert!(payload.contains("Host: example.com"), "Missing Host header");
+    let distinct: std::collections::HashSet<&String> = full.iter().collect();
+    assert_eq!(distinct.len(), full.len(), "no request is sent twice");
 }
 
 #[test]
-fn test_h2c_upgrade_header_variations() {
-    let payloads = get_h2c_payloads("/", "test.com", "POST", &[], &[]);
-
-    // Check for uppercase variation
-    let has_uppercase = payloads.iter().any(|p| p.contains("Upgrade: H2C"));
-    assert!(has_uppercase, "Missing uppercase H2C variation");
-
-    // Check for multiple protocols
-    let has_multiple = payloads
-        .iter()
-        .any(|p| p.contains("Upgrade: h2c, http/1.1"));
-    assert!(has_multiple, "Missing multiple protocols variation");
-
-    // Check for space variations
-    let has_space_prefix = payloads.iter().any(|p| p.contains(" Upgrade: h2c"));
-    assert!(has_space_prefix, "Missing space prefix variation");
+fn test_h2c_payloads_are_complete_unambiguous_requests() {
+    // An upgrade request must not carry a framing disagreement of its own: that
+    // is what cl-te and te-cl test, and it would leave bytes on the connection.
+    for payload in get_h2c_payloads("/test?a=1", "example.com", "PUT", &[], &[]) {
+        assert!(payload.starts_with("PUT /test?a=1 HTTP/1.1\r\nHost: example.com\r\n"));
+        assert!(payload.ends_with("\r\nContent-Length: 0\r\n\r\n"));
+        assert_eq!(payload.matches("\r\n\r\n").count(), 1);
+        assert_eq!(payload.matches("Content-Length").count(), 1);
+        assert!(!payload.to_lowercase().contains("transfer-encoding"));
+        assert!(!payload.replace("\r\n", "").contains(['\r', '\n']));
+    }
 }
 
 #[test]
-fn test_h2c_connection_header_variations() {
-    let payloads = get_h2c_payloads("/", "test.com", "GET", &[], &[]);
-
-    // Check for lowercase variation
-    let has_lowercase = payloads
-        .iter()
-        .any(|p| p.contains("Connection: upgrade, http2-settings"));
-    assert!(has_lowercase, "Missing lowercase connection variation");
-
-    // Check for uppercase variation
-    let has_uppercase = payloads
-        .iter()
-        .any(|p| p.contains("Connection: UPGRADE, HTTP2-SETTINGS"));
-    assert!(has_uppercase, "Missing uppercase connection variation");
-
-    // Check for different orderings
-    let has_reordered = payloads
-        .iter()
-        .any(|p| p.contains("Connection: HTTP2-Settings, Upgrade"));
-    assert!(has_reordered, "Missing reordered connection variation");
-}
-
-#[test]
-fn test_h2c_http2_settings_variations() {
-    let payloads = get_h2c_payloads("/", "test.com", "POST", &[], &[]);
-
-    // Check for lowercase variation
-    let has_lowercase = payloads.iter().any(|p| p.contains("http2-settings:"));
-    assert!(has_lowercase, "Missing lowercase HTTP2-Settings variation");
-
-    // Check for no-space variation
-    let has_nospace = payloads.iter().any(|p| p.contains("HTTP2-Settings:AAM"));
-    assert!(has_nospace, "Missing no-space HTTP2-Settings variation");
-
-    // Check for different settings values
-    let has_minimal = payloads
-        .iter()
-        .any(|p| p.contains("HTTP2-Settings: AAQAAP__"));
-    assert!(has_minimal, "Missing minimal settings variation");
-}
-
-#[test]
-fn test_h2c_with_transfer_encoding() {
-    let payloads = get_h2c_payloads("/", "test.com", "POST", &[], &[]);
-
-    // Should have payload combining H2C with Transfer-Encoding
-    let has_te_combo = payloads
-        .iter()
-        .any(|p| p.contains("Upgrade: h2c") && p.contains("Transfer-Encoding: chunked"));
-    assert!(has_te_combo, "Missing H2C + Transfer-Encoding combination");
-}
-
-#[test]
-fn test_h2c_with_content_length_smuggling() {
-    let payloads = get_h2c_payloads("/", "test.com", "GET", &[], &[]);
-
-    // Check for smuggled request payload
-    let has_smuggled = payloads.iter().any(|p| {
-        p.contains("Upgrade: h2c")
-            && p.contains("Content-Length: 30")
-            && p.contains("GET /smuggled HTTP/1.1")
-    });
-    assert!(
-        has_smuggled,
-        "Missing H2C smuggling with Content-Length payload"
-    );
-}
-
-#[test]
-fn test_h2c_double_upgrade_headers() {
-    let payloads = get_h2c_payloads("/", "test.com", "POST", &[], &[]);
-
-    // Check for double upgrade headers (similar to TE.TE obfuscation)
-    let has_double_upgrade = payloads.iter().any(|p| {
-        let upgrade_count = p.matches("Upgrade:").count();
-        upgrade_count >= 2
-    });
-    assert!(
-        has_double_upgrade,
-        "Missing double Upgrade header variation"
-    );
-}
-
-#[test]
-fn test_h2c_with_custom_headers() {
+fn test_h2c_payloads_carry_custom_headers_and_cookies() {
     let custom_headers = vec![
         "X-Custom: value".to_string(),
         "Authorization: Bearer token".to_string(),
     ];
-    let payloads = get_h2c_payloads("/api", "test.com", "POST", &custom_headers, &[]);
-
-    for payload in &payloads {
-        assert!(payload.contains("X-Custom: value"), "Missing custom header");
-        assert!(
-            payload.contains("Authorization: Bearer token"),
-            "Missing auth header"
-        );
-    }
-}
-
-#[test]
-fn test_h2c_with_cookies() {
     let cookies = vec!["session=abc123".to_string(), "user=test".to_string()];
-    let payloads = get_h2c_payloads("/", "test.com", "GET", &[], &cookies);
-
-    for payload in &payloads {
-        assert!(
-            payload.contains("Cookie: session=abc123; user=test"),
-            "Missing cookie header"
-        );
+    for payload in get_h2c_payloads("/api", "test.com", "POST", &custom_headers, &cookies) {
+        assert!(payload.contains(
+            "\r\nX-Custom: value\r\nAuthorization: Bearer token\r\n\
+             Cookie: session=abc123; user=test\r\n"
+        ));
     }
-}
-
-#[test]
-fn test_h2c_different_methods() {
-    let methods = vec!["GET", "POST", "PUT", "DELETE"];
-
-    for method in methods {
-        let payloads = get_h2c_payloads("/api", "test.com", method, &[], &[]);
-        for payload in &payloads {
-            assert!(
-                payload.starts_with(&format!("{} /api HTTP/1.1", method)),
-                "Method {} not properly set",
-                method
-            );
-        }
-    }
-}
-
-#[test]
-fn test_h2c_different_paths() {
-    let paths = vec!["/", "/api", "/api/v1/users", "/test?param=value"];
-
-    for path in paths {
-        let payloads = get_h2c_payloads(path, "test.com", "GET", &[], &[]);
-        for payload in &payloads {
-            assert!(
-                payload.contains(&format!("GET {} HTTP/1.1", path)),
-                "Path {} not properly set",
-                path
-            );
-        }
-    }
-}
-
-#[test]
-fn test_h2c_http_compliance() {
-    let payloads = get_h2c_payloads("/test", "example.com", "GET", &[], &[]);
-
-    for payload in &payloads {
-        // Each line should end with \r\n
-        let lines: Vec<&str> = payload.split("\r\n").collect();
-
-        // Should have HTTP version in first line
-        assert!(
-            lines[0].contains("HTTP/1.1"),
-            "Missing HTTP/1.1 in request line"
-        );
-
-        // Should have proper header format
-        let has_host = lines.iter().any(|line| line.starts_with("Host:"));
-        assert!(has_host, "Missing Host header");
-
-        // Check for Upgrade header (case-insensitive, may have leading space, may have space before colon)
-        let has_upgrade = lines.iter().any(|line| {
-            let trimmed = line.trim_start().to_lowercase();
-            trimmed.starts_with("upgrade") && trimmed.contains("h2c")
-        });
-        assert!(
-            has_upgrade,
-            "Missing Upgrade header in payload:\n{}",
-            payload
-        );
-    }
-}
-
-#[test]
-fn test_h2c_settings_header_position() {
-    let payloads = get_h2c_payloads("/", "test.com", "GET", &[], &[]);
-
-    // Should have at least one payload with HTTP2-Settings before Host header
-    // The payload with early settings has "HTTP2-Settings:" after "GET / HTTP/1.1"
-    let has_early_settings = payloads.iter().any(|p| {
-        // Find the positions of first occurrence
-        let lines: Vec<&str> = p.split("\r\n").collect();
-        let mut host_idx = None;
-        let mut settings_idx = None;
-
-        for (idx, line) in lines.iter().enumerate() {
-            if line.starts_with("Host:") && host_idx.is_none() {
-                host_idx = Some(idx);
-            }
-            if line.to_lowercase().starts_with("http2-settings:") && settings_idx.is_none() {
-                settings_idx = Some(idx);
-            }
-        }
-
-        match (host_idx, settings_idx) {
-            (Some(h), Some(s)) => s < h,
-            _ => false,
-        }
-    });
-    assert!(
-        has_early_settings,
-        "Missing early HTTP2-Settings position variation"
-    );
 }
 
 // ========== HTTP/2 (H2) Smuggling Tests ==========

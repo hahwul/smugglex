@@ -38,6 +38,8 @@ A front-end that reads chunks forwards the 5 bytes `0\r\n\r\n`, and the back-end
 
 On a CL.TE target, the `X` would stay on the back-end connection and corrupt the next request, which may belong to someone else. For that reason `te-cl` runs after `cl-te` and is skipped when `cl-te` finds a vulnerability.
 
+When `te-cl` finds a vulnerability, later checks leave out the probes that would only prove TE.CL again and report them as `skipped_payloads:te_cl_confirmed=N`. `--thorough` sends them.
+
 ## Run
 
 ```bash

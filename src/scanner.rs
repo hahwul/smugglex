@@ -8,6 +8,13 @@ use colored::*;
 use indicatif::ProgressBar;
 use std::time::Duration;
 
+mod session;
+
+pub use session::{
+    BLOCK_RECHECK_INTERVAL, BLOCK_RECHECK_PAUSE, BLOCK_STREAK, BLOCKED, ScanSession,
+};
+pub(crate) use session::{ordinary_headers, transfer_encoding_lines};
+
 /// Multiplier applied to baseline timing to determine anomaly threshold
 pub const TIMING_MULTIPLIER: u128 = 3;
 /// Minimum response delay in milliseconds to consider as suspicious
@@ -70,6 +77,14 @@ pub const PAIRED_DELTA_MS: u128 = 300;
 /// Slow aligned controls after which a check is abandoned: the target stalls on
 /// the header itself, so every further technique would only cost two timeouts.
 pub const HEADER_REACTIVE_LIMIT: usize = 2;
+
+/// Diagnostic of a second-request probe that found every request answered
+/// differently, plant or not.
+const TARGET_STATE_CHANGED: &str = "target_state_changed";
+/// Diagnostic of a check that gave up on Transfer-Encoding probes.
+pub(crate) const HEADER_REACTIVE_STALL: &str = "early_termination:header_reactive_stall";
+/// Reason given for payloads left out because of an earlier such check.
+pub(crate) const HEADER_REACTIVE: &str = "header_reactive";
 
 /// Parameters for running vulnerability checks
 pub struct CheckParams<'a> {
@@ -302,6 +317,7 @@ fn parse_chunked_message(body: &[u8]) -> Option<ChunkedMessage> {
     }
 }
 
+#[derive(Debug, Clone)]
 struct BaselineMeasurement {
     status: String,
     /// Representative HTTP status code from the successful baseline probes.
@@ -497,39 +513,49 @@ fn is_content_length_header_name(name: &str) -> bool {
     normalized_header_name(name) == "contentlength"
 }
 
-/// Send `count` shape-matched baseline probes that mirror the attack method but
-/// carry no smuggling artifacts (Content-Length: 0, empty body). Used to
-/// augment the GET baseline so timing thresholds account for backend's natural
-/// per-method latency overhead. Failed attempts remain `None` for status
-/// voting, while successful response durations augment the timing threshold.
-#[allow(clippy::too_many_arguments)]
+/// A well-formed request without a body: the baseline of a route, and the request
+/// every follow-up repeats to see whether the route still answers the same way.
+/// `headers` are complete header lines (see [`ordinary_headers`]).
+fn baseline_request(method: &str, path: &str, authority: &str, headers: &str) -> String {
+    let content_length = if method == "GET" {
+        ""
+    } else {
+        "Content-Length: 0\r\n"
+    };
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{headers}Connection: close\r\n{content_length}\r\n"
+    )
+}
+
+/// Send `baseline_count` copies of a baseline request concurrently.
+async fn send_baseline_requests(
+    params: &CheckParams<'_>,
+    request: &str,
+) -> Vec<Result<CappedResponse>> {
+    // Clamp to a minimum of 1 to avoid empty-slice panic and meaningless thresholds.
+    let requests = (0..params.baseline_count.max(1)).map(|_| {
+        send_probe(
+            params.host,
+            params.port,
+            request.as_bytes(),
+            params.timeout,
+            params.verbose,
+            params.use_tls,
+        )
+    });
+    futures::future::join_all(requests).await
+}
+
+/// Send shape-matched baseline probes that mirror the attack method but carry no
+/// smuggling artifacts (Content-Length: 0, empty body). Used to augment the GET
+/// baseline so timing thresholds account for backend's natural per-method
+/// latency overhead. Failed attempts remain `None` for status voting, while
+/// successful response durations augment the timing threshold.
 async fn method_matched_baseline_samples(
-    host: &str,
-    authority: &str,
-    port: u16,
-    path: &str,
-    method: &str,
-    count: usize,
-    timeout: u64,
-    verbose: bool,
-    use_tls: bool,
+    params: &CheckParams<'_>,
+    request: &str,
 ) -> Vec<Option<MethodBaselineSample>> {
-    let probe = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-        method, path, authority
-    );
-    let mut futures = Vec::with_capacity(count);
-    for _ in 0..count {
-        futures.push(send_probe(
-            host,
-            port,
-            probe.as_bytes(),
-            timeout,
-            verbose,
-            use_tls,
-        ));
-    }
-    futures::future::join_all(futures)
+    send_baseline_requests(params, request)
         .await
         .into_iter()
         .map(|result| {
@@ -539,36 +565,6 @@ async fn method_matched_baseline_samples(
             })
         })
         .collect()
-}
-
-/// Measure baseline by sending normal requests and computing median timing.
-/// Requests are sent concurrently for faster baseline establishment.
-async fn measure_baseline(
-    params: &CheckParams<'_>,
-    authority: &str,
-) -> Result<BaselineMeasurement> {
-    // Clamp to a minimum of 1 to avoid empty-slice panic and meaningless thresholds.
-    let count = params.baseline_count.max(1);
-
-    let normal_request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        params.path, authority
-    );
-
-    let mut futures = Vec::with_capacity(count);
-    for _ in 0..count {
-        futures.push(send_probe(
-            params.host,
-            params.port,
-            normal_request.as_bytes(),
-            params.timeout,
-            params.verbose,
-            params.use_tls,
-        ));
-    }
-
-    let results = futures::future::join_all(futures).await;
-    aggregate_baseline(results)
 }
 
 /// Aggregate the concurrent baseline probe results into a [`BaselineMeasurement`].
@@ -686,6 +682,21 @@ struct PayloadCheckParams<'a> {
     baseline_status_codes: &'a [Option<u16>],
 }
 
+impl<'a> PayloadCheckParams<'a> {
+    fn new(params: &CheckParams<'a>, attack_request: &'a [u8], timing: &'a TimingContext) -> Self {
+        Self {
+            host: params.host,
+            port: params.port,
+            attack_request,
+            timeout: params.timeout,
+            verbose: params.verbose,
+            use_tls: params.use_tls,
+            timing_threshold: timing.timing_threshold,
+            baseline_status_codes: &timing.attack_status_observations,
+        }
+    }
+}
+
 /// True for a 408/504 that the baseline does not already produce by itself.
 fn is_new_timeout_status(status_code: Option<u16>, baseline_status_codes: &[Option<u16>]) -> bool {
     matches!(status_code, Some(408 | 504)) && !baseline_majority_timeout(baseline_status_codes)
@@ -731,14 +742,12 @@ async fn observe_request(
     }
 }
 
-async fn check_single_payload(
-    params: &PayloadCheckParams<'_>,
-) -> Result<Option<VulnerabilityInfo>> {
-    let info = observe_request(params, params.attack_request).await?;
-    let suspicious = info.is_connection_timeout
+/// Whether a payload without an aligned control was answered late enough, or not
+/// at all, to be worth confirming.
+fn is_suspicious(params: &PayloadCheckParams<'_>, info: &VulnerabilityInfo) -> bool {
+    info.is_connection_timeout
         || is_new_timeout_status(info.status_code, params.baseline_status_codes)
-        || has_timing_anomaly(info.duration.as_millis(), params.timing_threshold);
-    Ok(suspicious.then_some(info))
+        || has_timing_anomaly(info.duration.as_millis(), params.timing_threshold)
 }
 
 /// The closest request to a probe that gives no server a reason to wait.
@@ -991,8 +1000,9 @@ async fn plain_body_is_slow(params: &PayloadCheckParams<'_>, threshold_ms: u128)
     Ok(is_stalled(params, &plain, threshold_ms))
 }
 
-/// Send a probe and, if it stalls, confirm it with `PAIRED_ROUNDS` interleaved
-/// control → probe rounds. Every control must be fast and every probe slow.
+/// Judge the answer to a probe (`info`) and, if it stalled, confirm it with
+/// `PAIRED_ROUNDS` interleaved control → probe rounds. Every control must be fast
+/// and every probe slow.
 ///
 /// The baseline requests have no body, so on a route that does slow work for
 /// every body (a login form, an upload) the control exceeds `slow_threshold`
@@ -1006,9 +1016,9 @@ async fn plain_body_is_slow(params: &PayloadCheckParams<'_>, threshold_ms: u128)
 async fn check_paired_payload(
     params: &PayloadCheckParams<'_>,
     aligned: &AlignedControl,
+    mut info: VulnerabilityInfo,
     slow_threshold: &mut u128,
 ) -> Result<PairedOutcome> {
-    let mut info = observe_request(params, params.attack_request).await?;
     if !is_stalled(params, &info, *slow_threshold) {
         return Ok(PairedOutcome::Clean);
     }
@@ -1448,8 +1458,8 @@ impl FollowupObservation {
     }
 }
 
-/// Send `FOLLOWUP_PROBE_COUNT` fresh-connection GET probes against the target
-/// path and count how many returned a response that diverges from the baseline
+/// Repeat the baseline GET `FOLLOWUP_PROBE_COUNT` times on fresh connections and
+/// count how many returned a response that diverges from the baseline
 /// (status code differs, or body length differs structurally per
 /// `bodies_diverge`). Each probe uses `Connection: close` so the scanner does
 /// not reuse the attack socket — divergence here therefore reflects state
@@ -1457,21 +1467,16 @@ impl FollowupObservation {
 /// signature for HTTP request smuggling.
 async fn observe_followup_divergence(
     params: &PayloadCheckParams<'_>,
-    path: &str,
-    baseline: &BaselineMeasurement,
+    timing: &TimingContext,
 ) -> FollowupObservation {
-    let authority = payload_authority(params.attack_request).unwrap_or(params.host);
-    let probe = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        path, authority
-    );
+    let baseline = &timing.baseline;
     let mut diverging = 0usize;
     let mut total = 0usize;
     for _ in 0..FOLLOWUP_PROBE_COUNT {
         let res = send_probe(
             params.host,
             params.port,
-            probe.as_bytes(),
+            timing.baseline_request.as_bytes(),
             params.timeout,
             params.verbose,
             params.use_tls,
@@ -1554,7 +1559,7 @@ fn followup_body_diverged(
         && bodies_diverge(body_length, baseline_body_length)
 }
 
-/// Send `FOLLOWUP_PROBE_COUNT` fresh-connection GET probes and count how many
+/// Repeat the baseline GET like [`observe_followup_divergence`] and count how many
 /// returned a response that *structurally* diverges from the baseline — a
 /// non-5xx status change (per `followup_status_diverged`) or a body-length
 /// divergence (per `bodies_diverge`). Stricter than `observe_followup_divergence`
@@ -1566,21 +1571,16 @@ fn followup_body_diverged(
 /// completed, so it must not be counted as part of the total either).
 async fn count_structural_followup_divergence(
     params: &PayloadCheckParams<'_>,
-    path: &str,
-    baseline: &BaselineMeasurement,
+    timing: &TimingContext,
 ) -> (usize, usize) {
-    let authority = payload_authority(params.attack_request).unwrap_or(params.host);
-    let probe = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        path, authority
-    );
+    let baseline = &timing.baseline;
     let mut diverging = 0usize;
     let mut completed = 0usize;
     for _ in 0..FOLLOWUP_PROBE_COUNT {
         if let Ok(answer) = send_probe(
             params.host,
             params.port,
-            probe.as_bytes(),
+            timing.baseline_request.as_bytes(),
             params.timeout,
             params.verbose,
             params.use_tls,
@@ -1658,25 +1658,24 @@ enum SecondRequestOutcome {
 async fn probe_second_request_desync(
     params: &PayloadCheckParams<'_>,
     benign_plant: &[u8],
-    path: &str,
-    baseline: &BaselineMeasurement,
+    timing: &TimingContext,
 ) -> SecondRequestOutcome {
     // The plant's own response is irrelevant here: the main loop has already
     // established that the target shows no direct anomaly.
     send_plant(params, params.attack_request).await;
-    let first = count_structural_followup_divergence(params, path, baseline).await;
+    let first = count_structural_followup_divergence(params, timing).await;
     if first.0 == 0 {
         return SecondRequestOutcome::Clean;
     }
 
     send_plant(params, benign_plant).await;
-    let benign = count_structural_followup_divergence(params, path, baseline).await;
+    let benign = count_structural_followup_divergence(params, timing).await;
     if benign.0 > 0 {
         return SecondRequestOutcome::TargetStateChanged;
     }
 
     send_plant(params, params.attack_request).await;
-    let second = count_structural_followup_divergence(params, path, baseline).await;
+    let second = count_structural_followup_divergence(params, timing).await;
     if second.0 == 0 {
         return SecondRequestOutcome::Clean;
     }
@@ -1786,7 +1785,7 @@ fn control_indicates_false_positive(
 
 /// "Status-only": detection fired on a 408/504 status WITHOUT a timing anomaly.
 /// A timing anomaly requires BOTH duration > timing_threshold AND duration >
-/// MIN_DELAY_MS (see `is_delayed` in check_single_payload), so "no timing
+/// MIN_DELAY_MS (see `has_timing_anomaly`), so "no timing
 /// anomaly" is the negation of that conjunction — not merely
 /// `duration <= timing_threshold`.
 fn is_status_only(info: &VulnerabilityInfo, timing_threshold: u128) -> bool {
@@ -1832,7 +1831,7 @@ async fn confirm_vulnerability(
 ) -> ConfirmationResult {
     // "Status-only" means detection fired on the 408/504 status WITHOUT a timing
     // anomaly. A timing anomaly requires BOTH duration > timing_threshold AND
-    // duration > MIN_DELAY_MS (see `is_delayed` in check_single_payload), so "no
+    // duration > MIN_DELAY_MS (see `has_timing_anomaly`), so "no
     // timing anomaly" is the negation of that conjunction — not merely
     // `duration <= timing_threshold`. The old check missed the gray zone where
     // timing_threshold < duration <= MIN_DELAY_MS, wrongly applying lenient
@@ -1849,7 +1848,9 @@ async fn confirm_vulnerability(
     // high-confidence timing finding.
     let mut matching_retries = 0usize;
     for _ in 0..CONFIRMATION_RETRIES {
-        if let Ok(Some(info)) = check_single_payload(params).await {
+        if let Ok(info) = observe_request(params, params.attack_request).await
+            && is_suspicious(params, &info)
+        {
             // Only same-signal retries count toward confirmation AND feed the
             // reported median duration. A foreign-signal retry (e.g. a response
             // timeout during a timing confirmation) has duration ==
@@ -2005,13 +2006,13 @@ struct VulnerabilityFinding {
 /// Build the final `CheckResult` from collected scan state.
 fn build_check_result(
     check_name: &str,
-    normal_status: String,
-    normal_duration: Duration,
+    timing: &TimingContext,
     vulnerability: Option<VulnerabilityFinding>,
-    timing_threshold: u128,
-    baseline_noisy: bool,
     diagnostics: Vec<String>,
 ) -> (CheckResult, Option<(usize, Vec<u8>)>) {
+    let normal_status = timing.baseline.status.clone();
+    let normal_duration = timing.baseline.duration;
+    let (timing_threshold, baseline_noisy) = (timing.timing_threshold, timing.baseline_noisy);
     if let Some(finding) = vulnerability {
         let VulnerabilityFinding {
             payload_index: idx,
@@ -2078,7 +2079,10 @@ fn build_check_result(
 }
 
 /// Baseline timing measurement together with the derived anomaly threshold.
+#[derive(Debug, Clone)]
 struct TimingContext {
+    /// The GET the baseline was measured with.
+    baseline_request: String,
     baseline: BaselineMeasurement,
     /// Status observations matching the attack method when those probes
     /// produced parseable responses; otherwise the ordinary GET baseline.
@@ -2093,6 +2097,15 @@ struct TimingContext {
     baseline_noisy: bool,
 }
 
+impl TimingContext {
+    /// Whether two measurements saw the target answer its baseline GET the same way.
+    fn answers_like(&self, other: &TimingContext) -> bool {
+        self.baseline
+            .status_observations
+            .contains(&other.baseline.status_code)
+    }
+}
+
 /// Measure the timing baseline and compute the noise-aware anomaly threshold.
 ///
 /// A slow attack must beat BOTH the relative multiplier over the median AND the
@@ -2102,35 +2115,21 @@ struct TimingContext {
 /// naturally slower than GET are a common false-positive source, and the plain
 /// GET baseline would otherwise understate the per-request floor for the real
 /// attack shape.
-async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingContext> {
-    let authority = params
-        .attack_requests
-        .first()
-        .and_then(|payload| payload_authority(payload))
-        .unwrap_or(params.host);
-    let baseline = measure_baseline(params, authority).await?;
+async fn establish_timing_context(
+    params: &CheckParams<'_>,
+    attack_method: &str,
+    authority: &str,
+    headers: &str,
+) -> Result<TimingContext> {
+    let get_request = baseline_request("GET", params.path, authority, headers);
+    let baseline = aggregate_baseline(send_baseline_requests(params, &get_request).await)?;
     let mut attack_status_observations = baseline.status_observations.clone();
 
-    let attack_method = params
-        .attack_requests
-        .first()
-        .map(|p| payload_method(p))
-        .unwrap_or_else(|| "GET".to_string());
     let mut max_baseline = baseline.max_duration;
     let mut median_baseline = baseline.duration;
     if attack_method != "GET" && !attack_method.is_empty() {
-        let method_samples = method_matched_baseline_samples(
-            params.host,
-            authority,
-            params.port,
-            params.path,
-            &attack_method,
-            params.baseline_count.max(1),
-            params.timeout,
-            params.verbose,
-            params.use_tls,
-        )
-        .await;
+        let method_request = baseline_request(attack_method, params.path, authority, headers);
+        let method_samples = method_matched_baseline_samples(params, &method_request).await;
         let method_status_observations: Vec<Option<u16>> = method_samples
             .iter()
             .map(|sample| sample.as_ref().and_then(|sample| sample.status_code))
@@ -2167,6 +2166,7 @@ async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingCont
     let baseline_noisy = baseline_is_noisy(median_baseline, max_baseline);
 
     Ok(TimingContext {
+        baseline_request: get_request,
         baseline,
         attack_status_observations,
         timing_threshold,
@@ -2179,6 +2179,10 @@ async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingCont
 /// residue, so running it once per check only repeats the same requests.
 fn is_cl_te_check(check_name: &str) -> bool {
     check_name.eq_ignore_ascii_case("cl-te") || check_name.eq_ignore_ascii_case("cl.te")
+}
+
+fn is_te_cl_check(check_name: &str) -> bool {
+    check_name.eq_ignore_ascii_case("te-cl") || check_name.eq_ignore_ascii_case("te.cl")
 }
 
 /// Plant for the second-request probe and its benign twin, derived from the
@@ -2215,34 +2219,25 @@ fn second_request_plants(attack_requests: &[Vec<u8>]) -> Option<(usize, Vec<u8>,
 /// target changed its answers for every request.
 async fn attempt_second_request_desync(
     params: &CheckParams<'_>,
-    baseline: &BaselineMeasurement,
-    timing_threshold: u128,
+    timing: &TimingContext,
 ) -> (Option<VulnerabilityFinding>, Option<String>) {
     let Some((payload_index, plant, benign_plant)) = second_request_plants(&params.attack_requests)
     else {
         return (None, None);
     };
 
+    let baseline = &timing.baseline;
     let payload_params = PayloadCheckParams {
-        host: params.host,
-        port: params.port,
-        attack_request: &plant,
-        timeout: params.timeout,
-        verbose: params.verbose,
-        use_tls: params.use_tls,
-        timing_threshold,
         baseline_status_codes: &baseline.status_observations,
+        ..PayloadCheckParams::new(params, &plant, timing)
     };
-    let followup =
-        match probe_second_request_desync(&payload_params, &benign_plant, params.path, baseline)
-            .await
-        {
-            SecondRequestOutcome::Clean => return (None, None),
-            SecondRequestOutcome::TargetStateChanged => {
-                return (None, Some("target_state_changed".to_string()));
-            }
-            SecondRequestOutcome::Desync(followup) => followup,
-        };
+    let followup = match probe_second_request_desync(&payload_params, &benign_plant, timing).await {
+        SecondRequestOutcome::Clean => return (None, None),
+        SecondRequestOutcome::TargetStateChanged => {
+            return (None, Some(TARGET_STATE_CHANGED.to_string()));
+        }
+        SecondRequestOutcome::Desync(followup) => followup,
+    };
 
     if params.verbose {
         println!(
@@ -2288,9 +2283,33 @@ fn log_payload_error(params: &CheckParams<'_>, payload_index: usize, error: &Smu
     }
 }
 
-/// Runs a set of attack requests for a given check type.
+/// Runs a set of attack requests for a given check type, on its own. A scan that
+/// runs several checks against one target should use
+/// [`run_checks_for_type_in_session`].
 pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult> {
+    run_checks_for_type_in_session(params, &mut ScanSession::standalone(None)).await
+}
+
+/// Runs a set of attack requests for a given check type, using and extending what
+/// earlier checks of the same target have learned (see [`ScanSession`]).
+pub async fn run_checks_for_type_in_session(
+    params: CheckParams<'_>,
+    session: &mut ScanSession,
+) -> Result<CheckResult> {
+    if session.is_blocked() {
+        return Ok(CheckResult::skipped(params.check_name, BLOCKED));
+    }
     let total_requests = params.attack_requests.len();
+    let probes: Vec<(usize, &Vec<u8>)> = params
+        .attack_requests
+        .iter()
+        .enumerate()
+        .filter(|(_, payload)| !session.is_header_reactive(payload))
+        .collect();
+    let known_reactive = total_requests - probes.len();
+    if probes.is_empty() && known_reactive > 0 {
+        return Ok(CheckResult::skipped(params.check_name, HEADER_REACTIVE));
+    }
 
     if !params.verbose {
         params.pb.set_message(format!(
@@ -2299,15 +2318,8 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
         ));
     }
 
-    let TimingContext {
-        baseline,
-        attack_status_observations,
-        timing_threshold,
-        mut paired_threshold,
-        baseline_noisy,
-    } = establish_timing_context(&params).await?;
-    let normal_status = baseline.status.clone();
-    let normal_duration = baseline.duration;
+    let (mut timing, mut inherited) = session.timing_context(&params).await?;
+    let mut paired_threshold = timing.paired_threshold;
 
     let mut vulnerability_info: Option<VulnerabilityFinding> = None;
 
@@ -2316,10 +2328,18 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
     // variant — that's a strong signal the responses are not smuggling.
     let mut consecutive_fp_rejections: usize = 0;
     let mut header_reactive_rejections: usize = 0;
+    let header_reactive_limit = session.header_reactive_limit();
+    let mut te_abandoned = false;
     let mut early_termination: Option<String> = None;
 
-    for (i, attack_request) in params.attack_requests.iter().enumerate() {
-        if params.delay > 0 && i > 0 {
+    for (position, &(i, attack_request)) in probes.iter().enumerate() {
+        let aligned = build_aligned_control(attack_request);
+        if te_abandoned && (aligned.is_some() || transfer_encoding_lines(attack_request).is_some())
+        {
+            continue;
+        }
+
+        if params.delay > 0 && position > 0 {
             tokio::time::sleep(Duration::from_millis(params.delay)).await;
         }
 
@@ -2337,26 +2357,36 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
             ));
         }
 
-        let payload_params = PayloadCheckParams {
-            host: params.host,
-            port: params.port,
-            attack_request,
-            timeout: params.timeout,
-            verbose: params.verbose,
-            use_tls: params.use_tls,
-            timing_threshold,
-            baseline_status_codes: &attack_status_observations,
-        };
+        let payload_params = PayloadCheckParams::new(&params, attack_request, &timing);
+        let answer = observe_request(&payload_params, attack_request).await;
+        if session.record_probe(session::refusal(&answer, &timing))
+            && session.confirm_block(&params, &timing).await
+        {
+            break;
+        }
 
         // Payloads with an aligned control are decided by paired rounds alone.
         // The body/header/follow-up escapes below compare against a control
         // without the Transfer-Encoding header, so they would keep a target that
         // merely reacts to that header.
-        if let Some(aligned) = build_aligned_control(attack_request) {
+        if let Some(aligned) = aligned {
             consecutive_fp_rejections = 0;
-            match check_paired_payload(&payload_params, &aligned, &mut paired_threshold).await {
+            let outcome = match answer {
+                Ok(info) => {
+                    check_paired_payload(&payload_params, &aligned, info, &mut paired_threshold)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match outcome {
                 Ok(PairedOutcome::Clean) => {}
                 Ok(PairedOutcome::HeaderReactive) => {
+                    // A target that has stopped answering altogether stalls on
+                    // every control as well, which says nothing about the header.
+                    if session.recheck_allowed() && session.confirm_block(&params, &timing).await {
+                        break;
+                    }
+                    session.record_header_reactive(attack_request);
                     header_reactive_rejections += 1;
                     if params.verbose {
                         println!(
@@ -2366,15 +2396,17 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
                             i,
                         );
                     }
-                    if header_reactive_rejections >= HEADER_REACTIVE_LIMIT {
-                        early_termination =
-                            Some("early_termination:header_reactive_stall".to_string());
-                        break;
+                    if header_reactive_rejections >= header_reactive_limit {
+                        early_termination = Some(HEADER_REACTIVE_STALL.to_string());
+                        if !session.is_shared() {
+                            break;
+                        }
+                        session.abandon_transfer_encoding();
+                        te_abandoned = true;
                     }
                 }
                 Ok(PairedOutcome::Confirmed(info, evidence)) => {
-                    let followup =
-                        observe_followup_divergence(&payload_params, params.path, &baseline).await;
+                    let followup = observe_followup_divergence(&payload_params, &timing).await;
                     vulnerability_info = Some(VulnerabilityFinding {
                         payload_index: i,
                         payload: attack_request.clone(),
@@ -2391,8 +2423,30 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
             continue;
         }
 
-        match check_single_payload(&payload_params).await {
-            Ok(Some(mut info)) => {
+        // These payloads are judged against the baseline alone or a control that is
+        // sent only after confirmation. An inherited baseline may be out of date by
+        // now (load, throttling), so it can clear a payload but not convict one.
+        if inherited && matches!(&answer, Ok(info) if is_suspicious(&payload_params, info)) {
+            match session.measure(&params).await {
+                Ok(current) if timing.answers_like(&current) => {
+                    session.share(&params, &current);
+                    paired_threshold = paired_threshold.max(current.paired_threshold);
+                    timing = current;
+                    inherited = false;
+                }
+                _ => {
+                    if session.confirm_block(&params, &timing).await {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        let payload_params = PayloadCheckParams::new(&params, attack_request, &timing);
+        let timing_threshold = timing.timing_threshold;
+
+        match answer {
+            Ok(mut info) if is_suspicious(&payload_params, &info) => {
                 let confirmation = confirm_vulnerability(&payload_params, &info).await;
                 if confirmation.confirmed {
                     // Use the median of (initial + retry) durations to dampen
@@ -2418,9 +2472,8 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
                     // Post-attack follow-up probes: detect proxy↔backend
                     // desync that persists past the attack. Strong escape
                     // signal — overrides the control FP rule.
-                    let followup_observation = Some(
-                        observe_followup_divergence(&payload_params, params.path, &baseline).await,
-                    );
+                    let followup_observation =
+                        Some(observe_followup_divergence(&payload_params, &timing).await);
 
                     // FP rejection considers both control similarity AND the
                     // absence of follow-up divergence. If the follow-up
@@ -2480,7 +2533,7 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
                     consecutive_fp_rejections = 0;
                 }
             }
-            Ok(None) => {
+            Ok(_) => {
                 // No detection signal at all → reset the streak.
                 consecutive_fp_rejections = 0;
             }
@@ -2496,26 +2549,43 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
         }
     }
 
+    // The last probes were all refused and nothing has explained it yet: without
+    // this request, a check that ends right after a block would look clean.
+    if vulnerability_info.is_none() && !session.is_blocked() && session.refused_streak() {
+        session.confirm_block(&params, &timing).await;
+    }
+
     let mut diagnostics: Vec<String> = early_termination.into_iter().collect();
 
     // Second-request desync probe: only when the main loop found no direct
     // anomaly and did not early-terminate.
-    if is_cl_te_check(params.check_name) && vulnerability_info.is_none() && diagnostics.is_empty() {
-        let (finding, diagnostic) =
-            attempt_second_request_desync(&params, &baseline, timing_threshold).await;
+    if is_cl_te_check(params.check_name)
+        && vulnerability_info.is_none()
+        && diagnostics.is_empty()
+        && !session.is_blocked()
+    {
+        let (finding, diagnostic) = attempt_second_request_desync(&params, &timing).await;
         vulnerability_info = finding;
+        if diagnostic.is_some() {
+            session.confirm_block(&params, &timing).await;
+        }
         diagnostics.extend(diagnostic);
     }
 
-    let (result, exported) = build_check_result(
-        params.check_name,
-        normal_status,
-        normal_duration,
-        vulnerability_info,
-        timing_threshold,
-        baseline_noisy,
-        diagnostics,
-    );
+    if known_reactive > 0 {
+        diagnostics.push(format!(
+            "skipped_payloads:{HEADER_REACTIVE}={known_reactive}"
+        ));
+    }
+    if session.is_blocked() {
+        diagnostics.push(BLOCKED.to_string());
+    }
+    if vulnerability_info.is_some() {
+        session.record_finding(params.check_name);
+    }
+
+    let (result, exported) =
+        build_check_result(params.check_name, &timing, vulnerability_info, diagnostics);
 
     if let (Some((payload_index, payload)), Some(export_dir)) = (exported, params.export_dir)
         && let Err(e) = export_payload(

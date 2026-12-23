@@ -19,7 +19,10 @@ use crate::payloads::{
     ProbeDirection, get_cl_edge_case_payloads, get_cl_te_payloads, get_te_cl_payloads,
     get_te_te_payloads,
 };
-use crate::scanner::{build_control_request, response_body_length, strands_bytes};
+use crate::scanner::{
+    BLOCKED, HEADER_REACTIVE, HEADER_REACTIVE_STALL, ScanSession, build_aligned_control,
+    build_control_request, response_body_length, transfer_encoding_lines,
+};
 use crate::utils::parse_status_code;
 
 /// Keep the opt-in parser audit bounded even when the caller does not pass
@@ -79,6 +82,10 @@ impl Observation {
     fn gateway_timeout(&self) -> bool {
         matches!(self.status_code, Some(408 | 504))
     }
+
+    fn stalled(&self) -> bool {
+        self.timed_out || self.gateway_timeout()
+    }
 }
 
 fn build_cases(
@@ -88,7 +95,7 @@ fn build_cases(
     custom_headers: &[String],
     cookies: &[String],
     max_payloads: Option<usize>,
-    confirmed_direction: Option<ProbeDirection>,
+    session: &ScanSession,
 ) -> Vec<ParserCase> {
     let limit = max_payloads.unwrap_or(DEFAULT_CASE_LIMIT);
     // The TE families already return raw bytes; cl-edge is pure ASCII, so convert
@@ -114,10 +121,8 @@ fn build_cases(
                 .collect(),
         ),
     ];
-    if let Some(direction) = confirmed_direction {
-        for (_, payloads) in &mut families {
-            payloads.retain(|payload| !strands_bytes(payload, direction));
-        }
+    for (_, payloads) in &mut families {
+        payloads.retain(|payload| !session.withholds(payload));
     }
     let mut cases = Vec::new();
     let add_case = |cases: &mut Vec<ParserCase>, family: &str, index: usize, probe: Vec<u8>| {
@@ -255,7 +260,7 @@ fn is_timeout_backed_candidate(probe: &Observation, control: &Observation) -> bo
     // overload or a route-specific server error can make a probe's 408/504
     // look different without any framing discrepancy. Require a non-5xx
     // non-timeout control response before promoting the timeout difference.
-    (probe.timed_out || probe.gateway_timeout())
+    probe.stalled()
         && control.responded()
         && control
             .status_code
@@ -292,6 +297,25 @@ async fn confirm_timeout_difference(
     true
 }
 
+/// Whether the target stalls on the headers of the probe even when both framings
+/// agree. The regular control has no Transfer-Encoding header, so it cannot tell
+/// such a target (a WAF tarpit) from a parser discrepancy.
+async fn stalls_on_headers(case: &ParserCase, params: &ParserDiscrepancyParams<'_>) -> bool {
+    let Some(aligned) = build_aligned_control(&case.probe) else {
+        return false;
+    };
+    observe(
+        params.host,
+        params.port,
+        &aligned.request,
+        params.timeout,
+        params.verbose,
+        params.use_tls,
+    )
+    .await
+    .stalled()
+}
+
 /// Run the opt-in parser discrepancy audit.
 pub async fn run_parser_discrepancy_check(
     params: ParserDiscrepancyParams<'_>,
@@ -306,6 +330,20 @@ pub async fn run_parser_discrepancy_check_with_authority(
     params: ParserDiscrepancyParams<'_>,
     authority: &str,
 ) -> Result<CheckResult> {
+    let mut session = ScanSession::standalone(params.confirmed_direction);
+    run_parser_discrepancy_check_in_session(params, authority, &mut session).await
+}
+
+/// Run the parser discrepancy audit with what earlier checks of the same target
+/// have learned. The confirmed direction is taken from `session`.
+pub async fn run_parser_discrepancy_check_in_session(
+    params: ParserDiscrepancyParams<'_>,
+    authority: &str,
+    session: &mut ScanSession,
+) -> Result<CheckResult> {
+    if session.is_blocked() {
+        return Ok(CheckResult::skipped("parser-discrepancy", BLOCKED));
+    }
     let cases = build_cases(
         params.path,
         authority,
@@ -313,7 +351,7 @@ pub async fn run_parser_discrepancy_check_with_authority(
         params.custom_headers,
         params.cookies,
         params.max_payloads,
-        params.confirmed_direction,
+        session,
     );
     if cases.is_empty() {
         return Err(SmugglexError::InvalidInput(
@@ -331,8 +369,19 @@ pub async fn run_parser_discrepancy_check_with_authority(
     // letting a later case silently overwrite the first-observed baseline.
     let mut normal_captured = false;
     let repetitions = params.baseline_count.clamp(1, 3);
+    let header_reactive_limit = session.header_reactive_limit();
+    let mut header_reactive_stalls = 0;
+    let mut te_abandoned = false;
+    let mut known_reactive = 0;
 
     for (index, case) in cases.iter().enumerate() {
+        if te_abandoned && transfer_encoding_lines(&case.probe).is_some() {
+            continue;
+        }
+        if session.is_header_reactive(&case.probe) {
+            known_reactive += 1;
+            continue;
+        }
         if params.delay > 0 && index > 0 {
             tokio::time::sleep(Duration::from_millis(params.delay)).await;
         }
@@ -382,9 +431,18 @@ pub async fn run_parser_discrepancy_check_with_authority(
             observed_differences.push(format!("{}:{}", case.name, signals.join("|")));
         }
 
-        if is_timeout_backed_candidate(&probe, &control)
-            && confirm_timeout_difference(case, &params).await
-        {
+        let candidate = is_timeout_backed_candidate(&probe, &control);
+        if candidate && stalls_on_headers(case, &params).await {
+            session.record_header_reactive(&case.probe);
+            header_reactive_stalls += 1;
+            if header_reactive_stalls >= header_reactive_limit {
+                session.abandon_transfer_encoding();
+                te_abandoned = true;
+            }
+            continue;
+        }
+
+        if candidate && confirm_timeout_difference(case, &params).await {
             let mut detection_signals = vec![
                 "parser_discrepancy_timeout".to_string(),
                 format!("case:{}", case.name),
@@ -411,7 +469,19 @@ pub async fn run_parser_discrepancy_check_with_authority(
         }
     }
 
+    if known_reactive == cases.len() {
+        return Ok(CheckResult::skipped("parser-discrepancy", HEADER_REACTIVE));
+    }
+
     let mut diagnostics = Vec::new();
+    if te_abandoned {
+        diagnostics.push(HEADER_REACTIVE_STALL.to_string());
+    }
+    if known_reactive > 0 {
+        diagnostics.push(format!(
+            "skipped_payloads:{HEADER_REACTIVE}={known_reactive}"
+        ));
+    }
     if !saw_response {
         diagnostics.push("parser_baseline_no_response".to_string());
     }
@@ -441,6 +511,11 @@ pub async fn run_parser_discrepancy_check_with_authority(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::strands_bytes;
+
+    fn session(confirmed: Option<ProbeDirection>) -> ScanSession {
+        ScanSession::standalone(confirmed)
+    }
 
     fn observation(status: Option<u16>, body_length: usize) -> Observation {
         Observation {
@@ -493,7 +568,15 @@ mod tests {
 
     #[test]
     fn parser_case_has_a_framing_stripped_control() {
-        let cases = build_cases("/", "example.test", "POST", &[], &[], Some(1), None);
+        let cases = build_cases(
+            "/",
+            "example.test",
+            "POST",
+            &[],
+            &[],
+            Some(1),
+            &session(None),
+        );
         assert_eq!(cases.len(), 1);
         assert!(!cases[0].probe.is_empty());
         assert!(cases[0].control.contains("Content-Length:"));
@@ -508,7 +591,7 @@ mod tests {
     #[test]
     fn residue_probes_are_left_out_on_request() {
         let limit = Some(usize::MAX);
-        let all = build_cases("/", "example.test", "POST", &[], &[], limit, None);
+        let all = build_cases("/", "example.test", "POST", &[], &[], limit, &session(None));
         let safe = build_cases(
             "/",
             "example.test",
@@ -516,7 +599,7 @@ mod tests {
             &[],
             &[],
             limit,
-            Some(ProbeDirection::ClTe),
+            &session(Some(ProbeDirection::ClTe)),
         );
         assert!(
             all.iter()
@@ -533,7 +616,7 @@ mod tests {
 
     #[test]
     fn default_corpus_covers_each_framing_family() {
-        let cases = build_cases("/", "example.test", "POST", &[], &[], None, None);
+        let cases = build_cases("/", "example.test", "POST", &[], &[], None, &session(None));
         assert_eq!(cases.len(), DEFAULT_CASE_LIMIT);
         assert_eq!(cases[0].name, "cl-te[0]");
         assert_eq!(cases[1].name, "te-cl[0]");

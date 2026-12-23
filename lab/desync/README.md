@@ -79,12 +79,14 @@ code `1`):
   until the frontend's `UPSTREAM_TIMEOUT` fires (504). The control request keeps
   the same headers with consistent framing and is fast every time
   (`aligned_control_fast:3/3`).
-- The **`te-cl`** check is not run (`skipped:cl_te_confirmed`): its probes would
-  leave a byte on the shared backend connection.
-- **`te-te`**, **`h2c`**, **`h2`** and **`cl-edge`** report the same desync with
-  `direction:CL.TE`, because each of them has a payload with the plain header.
-  Every check confirms on its own and waits for 504s, so a full scan takes about
-  two minutes. `-c cl-te` is enough to see the finding.
+- **`te-cl`** and **`te-te`** are not run (`skipped:cl_te_confirmed`): their probes
+  would leave a byte on the shared backend connection or prove CL.TE once more.
+- **`cl-edge`** leaves such payloads out (`skipped_payloads:cl_te_confirmed=N`), and
+  **`h2c`** finds nothing: the chain does not forward `Upgrade`.
+
+A full scan takes about 25 seconds, most of it spent waiting for the 504s that
+confirm the finding. With `--thorough`, `te-te`, `cl-edge` and `h2` report the same
+desync with `direction:CL.TE` as well, and each waits for its own 504s.
 
 The smuggle exploit prints `CL.TE [TE:plain]: [200, 405, 405, …]` and
 `Smuggle delivered`.

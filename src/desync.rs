@@ -14,7 +14,7 @@ use crate::http::{
 };
 use crate::model::{CheckResult, Confidence};
 use crate::payloads::{format_cookies, format_custom_headers};
-use crate::scanner::response_body_length;
+use crate::scanner::{ordinary_headers, response_body_length};
 use crate::utils::parse_status_code;
 use chrono::Utc;
 use indicatif::ProgressBar;
@@ -603,10 +603,9 @@ fn build_followup_request(
     custom_headers: &[String],
     cookies: &[String],
 ) -> String {
-    let custom = format_custom_headers(custom_headers);
-    let cookie = format_cookies(cookies);
+    let headers = ordinary_headers(custom_headers, cookies);
     format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\n{custom}{cookie}Connection: close\r\nX-Smugglex-Followup: 1\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\n{headers}Connection: close\r\nX-Smugglex-Followup: 1\r\n\r\n"
     )
 }
 
