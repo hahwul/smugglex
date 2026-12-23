@@ -4,6 +4,43 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+A default scan of a clean target now sends about 120 requests instead of about 400, measured on a local test server. If you parse the reports or the exit code, read the entries marked **Breaking** first.
+
+### Added
+- `--thorough` sends the full payload corpus, adds the `h2` check and keeps testing a direction that is already confirmed. Without it, a scan sends a core set of techniques (#207).
+- Scans stop when the target starts to block or rate limit them. The report marks the interrupted check with `blocked_or_rate_limited` and lists the remaining ones as skipped (#207, #208).
+- `h2c` follows an accepted upgrade into the HTTP/2 connection behind it, and reports a finding only if a request inside the tunnel is answered (#207).
+
+### Changed
+- **Breaking:** `cl-te` and `te-cl` findings now name the actual desync direction. The two checks used to send each other's timing probe, so results can move from one label to the other (#207).
+- **Breaking:** A scan that the target blocked exits with `2` instead of `0` if nothing was found. In a batch, one blocked target is enough (#210).
+- **Breaking:** `h2` is no longer in the default set and runs when named or with `--thorough`. `h2-downgrade` still runs by default on https targets (#207).
+- **Breaking:** Unknown names in `--checks` or `--exploit`, invalid `--exploit-ports` and malformed `-H` headers are usage errors (exit code `2`), even next to valid ones (#144).
+- `parser-discrepancy` compares answers to masked header lines instead of waiting for timeouts. It finds headers that one server reads and the next one misses, with medium confidence, because a disagreement alone does not prove smuggling. The old timeout-based audit runs with `--thorough` (#208).
+- `cl-0` finds real front-end/back-end chains, which it used to report as clean, and tells them (high confidence) from a single server that ignores request bodies (medium). Its probes no longer leave a surplus response on a connection that other users share (#208).
+- `0-cl` finds back-ends that answer before they read the request body. Its old probes missed such chains and could mix up other users' responses. The result depends on the path, so try a static file or a redirect (#209).
+- Once `cl-te` or `te-cl` is confirmed, probes that would leave bytes on a shared back-end connection are held back and listed as `skipped:` or `skipped_payloads:` diagnostics (#207).
+- `localhost-access` and `path-fuzz` need a finding other than `parser-discrepancy`, `cl-0` or `0-cl`, because their payloads do not work on those (#208, #209).
+- `--json` also applies to `--help`, startup errors and input errors (#144).
+- Redesigned the docs site and landing page, with fixes for search, mobile navigation and contrast (#194, #195, #196, #197, #198, #199, #206).
+- Removed `openssl` from the runtime Docker image, and updated dependencies and CI actions (#159).
+
+### Removed
+- Library: `http::expect_continue_sequence` with its types, `SmugglexError::UrlParse`, `output::save_results_to_file`, `payloads::contains_te_header_pattern`, and the exploit functions without `_with_authority` in their name. `cli::unknown_check_names` and `cli::has_any_known_check` take one argument less (#164, #209).
+
+### Fixed
+- Fewer false positives: targets that only react to the `Transfer-Encoding` header, answer ordinary requests with 5xx, or are slow or flaky to connect to are no longer reported (#146, #172, #180, #205, #207).
+- Retries confirm a finding only if they show the same signal as the first detection, and the control request keeps all headers and changes only the framing (#162, #172, #207).
+- Fewer missed findings: a failed baseline request, a network error between probes or a fast `504` no longer hides a vulnerability (#172, #180, #204).
+- Headers and cookies given by the user are sent with baseline and follow-up requests too, so routes behind a login are compared with themselves (#207).
+- The `reveal` exploit reports a `Host` or `Connection` header that the front-end rewrote (#162).
+- Truncated, oversized or badly chunked responses are no longer read as complete, and proxy tunnels keep bytes that arrive right after the `CONNECT` answer (#145).
+- IPv6 targets and proxies are written correctly in requests, and `--raw-request` rejects files without a valid request line or header end (#145).
+- Fixed a crash on a short HTTP/2 HEADERS frame with the PRIORITY flag (#207).
+- `-o` never overwrites a file that happens to have the name of its temporary file, and creates reports with mode `0600` on Unix (#179).
+
 ## 0.4.0
 
 ### Added
