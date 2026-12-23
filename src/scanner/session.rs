@@ -341,9 +341,17 @@ pub(super) fn refusal(
     if info.status.is_empty() {
         return Some(Refusal::Connection);
     }
-    let code = info
-        .status_code
-        .filter(|code| matches!(code, 403 | 429 | 503))?;
+    status_refusal(Some(info.status_code?), timing)
+}
+
+/// [`refusal`] for the status of an answer, `None` if there was no answer.
+pub(super) fn status_refusal(status: Option<u16>, timing: &TimingContext) -> Option<Refusal> {
+    let Some(code) = status else {
+        return Some(Refusal::Connection);
+    };
+    if !matches!(code, 403 | 429 | 503) {
+        return None;
+    }
     let expected = [
         &timing.baseline.status_observations,
         &timing.attack_status_observations,

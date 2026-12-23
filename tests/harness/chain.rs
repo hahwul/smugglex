@@ -1,7 +1,6 @@
 //! Mock front-end/back-end chain that frames request bodies the way real
 //! servers do, so probes are judged by their bytes and not by request order.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,7 +21,8 @@ pub struct ChainConfig {
     pub back: Framing,
     /// How long the back-end waits for missing body bytes before the client gets
     /// a 400. `None` answers 200 at once, so only left-over bytes give the
-    /// desync away.
+    /// desync away. The connection then waits for the rest of the body, and the
+    /// next request on it is taken for that.
     pub body_timeout: Option<Duration>,
     /// Answer every request with 403 once this many requests carried a
     /// Transfer-Encoding header.
@@ -42,6 +42,17 @@ pub struct ChainConfig {
     pub te_waf: Option<TeWaf>,
     /// Answer 401 to requests without this header line.
     pub required_header: Option<&'static str>,
+    /// The one Transfer-Encoding line that this chain disagrees on.
+    pub te_line: &'static str,
+    /// Answer 400 to every other request with a Transfer-Encoding header.
+    pub strict: bool,
+    /// The application answers every method alike, so only a malformed request
+    /// line shows that a request was read out of step.
+    pub any_method: bool,
+    /// Number of plants whose left-over bytes the next request runs into. Those of
+    /// later ones stay on a connection that no other request uses, as with a
+    /// front-end whose threads have their own back-end connections.
+    pub plants_in_reach: usize,
 }
 
 // Not every test binary that includes this module needs both.
@@ -66,9 +77,15 @@ impl Default for ChainConfig {
             slow_after: None,
             te_waf: None,
             required_header: None,
+            te_line: PLAIN_TE_LINE,
+            strict: false,
+            any_method: false,
+            plants_in_reach: usize::MAX,
         }
     }
 }
+
+const PLAIN_TE_LINE: &str = "Transfer-Encoding: chunked";
 
 pub struct MockChain {
     pub host: String,
@@ -84,7 +101,7 @@ impl MockChain {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
         // Bytes left on the shared back-end connection prefix the next request.
-        let poisoned = Arc::new(AtomicBool::new(false));
+        let poisoned = Arc::new(Mutex::new(Vec::new()));
 
         let handle = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
@@ -93,10 +110,18 @@ impl MockChain {
                     let mut buf = vec![0u8; 8192];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let request = buf[..n].to_vec();
-                    let (seen, te_seen) = {
+                    let (seen, te_seen, plants) = {
                         let mut log = log.lock().unwrap();
                         log.push(request.clone());
-                        (log.len(), log.iter().filter(|r| has_te(r)).count())
+                        let count = |test: &dyn Fn(&[u8]) -> bool| {
+                            log.iter().filter(|request| test(request)).count()
+                        };
+                        let plants = count(&|request| request.ends_with(b"GET / "));
+                        (
+                            log.len(),
+                            count(&|request| has_te(&config, request)),
+                            plants,
+                        )
                     };
                     if let Some((_, delay)) = config.slow_after.filter(|(limit, _)| seen > *limit) {
                         tokio::time::sleep(delay).await;
@@ -115,6 +140,9 @@ impl MockChain {
                     } else {
                         answer(&config, &request, &poisoned).await
                     };
+                    if plants > config.plants_in_reach {
+                        poisoned.lock().unwrap().clear();
+                    }
                     let body = "x".repeat(200);
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -145,7 +173,7 @@ impl Drop for MockChain {
     }
 }
 
-async fn answer(config: &ChainConfig, request: &[u8], poisoned: &AtomicBool) -> &'static str {
+async fn answer(config: &ChainConfig, request: &[u8], poisoned: &Mutex<Vec<u8>>) -> &'static str {
     let text = String::from_utf8_lossy(request);
     if text.to_ascii_lowercase().contains("transfer-encoding") {
         match config.te_waf {
@@ -163,8 +191,14 @@ async fn answer(config: &ChainConfig, request: &[u8], poisoned: &AtomicBool) -> 
     {
         return "401 Unauthorized";
     }
-    if poisoned.swap(false, Ordering::SeqCst) {
-        return "405 Method Not Allowed";
+    let prefix = std::mem::take(&mut *poisoned.lock().unwrap());
+    if !prefix.is_empty() {
+        // `GGET / HTTP/1.1` is well-formed, `GET / GET / HTTP/1.1` is not.
+        return match (prefix.contains(&b' '), config.any_method) {
+            (true, _) => "400 Bad Request",
+            (false, false) => "405 Method Not Allowed",
+            (false, true) => "200 OK",
+        };
     }
     let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
         return "400 Bad Request";
@@ -176,8 +210,9 @@ async fn answer(config: &ChainConfig, request: &[u8], poisoned: &AtomicBool) -> 
     {
         tokio::time::sleep(delay).await;
     }
-    if !has_te(request) {
-        return "200 OK";
+    if !has_te(config, request) {
+        let refused = config.strict && text.to_ascii_lowercase().contains("transfer");
+        return if refused { "400 Bad Request" } else { "200 OK" };
     }
 
     let forwarded = match config.front {
@@ -193,21 +228,23 @@ async fn answer(config: &ChainConfig, request: &[u8], poisoned: &AtomicBool) -> 
     };
     match (consumed, config.body_timeout) {
         (Some(consumed), _) => {
-            poisoned.store(consumed < forwarded.len(), Ordering::SeqCst);
+            *poisoned.lock().unwrap() = forwarded[consumed..].to_vec();
             "200 OK"
         }
         (None, Some(timeout)) => {
             tokio::time::sleep(timeout).await;
             "400 Bad Request"
         }
-        (None, None) => "200 OK",
+        (None, None) => {
+            *poisoned.lock().unwrap() = b"rest of a body".to_vec();
+            "200 OK"
+        }
     }
 }
 
-/// The mock understands the plain header only, like a server that ignores every
-/// obfuscated spelling.
-fn has_te(request: &[u8]) -> bool {
-    String::from_utf8_lossy(request).contains("\r\nTransfer-Encoding: chunked\r\n")
+/// The mock understands one spelling only, like a server that ignores every other.
+fn has_te(config: &ChainConfig, request: &[u8]) -> bool {
+    String::from_utf8_lossy(request).contains(&format!("\r\n{}\r\n", config.te_line))
 }
 
 fn content_length(request: &[u8]) -> usize {

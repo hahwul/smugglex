@@ -78,7 +78,8 @@ A check without a finding is not always a clean result. The `diagnostics` array 
 | `early_termination:header_reactive_stall` | The target stalls on the `Transfer-Encoding` header itself, so the check stopped sending payloads with that header |
 | `skipped_payloads:header_reactive=N` | `N` payloads were left out because their `Transfer-Encoding` line already stalled that way in an earlier check |
 | `skipped:header_reactive` | The check did not run because that applies to all its payloads |
-| `target_state_changed` | The target's answers changed during the second-request probe of `cl-te`, with or without a planted byte, or during `parser-discrepancy`. The check is incomplete |
+| `target_state_changed` | The target's answers changed during the second-request probe of `cl-te`, with or without a planted byte, or during `parser-discrepancy`. The check is incomplete. A vulnerable front-end with several back-end connection pools can cause it as well |
+| `second_request_unconfirmed` | A request after the planted bytes of `cl-te` was answered differently, but not when the probe was repeated. The target may be vulnerable with several back-end connection pools, so scan it again |
 | `parser_baseline_no_response` | `parser-discrepancy` got no answer to an ordinary request |
 | `cl0_connection_not_reused:<case>` | The server did not answer a second request on the same connection, so `cl-0` could not test this case properly |
 | `cl0_baseline_unstable`, `zero_cl_baseline_unstable` | Ordinary requests are answered differently from one time to the next, so `cl-0` or `0-cl` stopped |

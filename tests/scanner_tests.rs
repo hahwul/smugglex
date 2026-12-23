@@ -1755,6 +1755,16 @@ async fn run_check(
     port: u16,
     attack_requests: Vec<Vec<u8>>,
 ) -> CheckResult {
+    run_check_with_timeout(check_name, host, port, attack_requests, 5).await
+}
+
+async fn run_check_with_timeout(
+    check_name: &str,
+    host: &str,
+    port: u16,
+    attack_requests: Vec<Vec<u8>>,
+    timeout: u64,
+) -> CheckResult {
     let pb = ProgressBar::hidden();
     run_checks_for_type(CheckParams {
         pb: &pb,
@@ -1763,7 +1773,7 @@ async fn run_check(
         port,
         path: "/",
         attack_requests,
-        timeout: 5,
+        timeout,
         verbose: false,
         use_tls: false,
         export_dir: None,
@@ -1844,6 +1854,27 @@ async fn test_sub_second_cl_te_detected() {
     assert_eq!(result.confidence, Some(smugglex::model::Confidence::Medium));
     assert!(has_signal(&result, "direction:CL.TE"));
     assert!(has_signal(&result, "aligned_control_fast:3/3"));
+}
+
+/// Most real front-ends wait longer for the back-end than the scanner does, so
+/// the probe ends in the scanner's own timeout. The controls between the probes
+/// were answered, which makes that more than an unexplained silence.
+#[tokio::test]
+async fn test_cl_te_beyond_own_timeout_has_medium_confidence() {
+    let chain = MockChain::start(ChainConfig {
+        front: Framing::ContentLength,
+        back: Framing::TransferEncoding,
+        body_timeout: Some(Duration::from_secs(30)),
+        ..ChainConfig::default()
+    })
+    .await;
+    let payloads = get_cl_te_payloads_for(PayloadTier::Core, "/", &chain.host, "POST", &[], &[]);
+    let result = run_check_with_timeout("cl-te", &chain.host, chain.port, payloads, 1).await;
+
+    assert!(result.vulnerable, "diagnostics: {:?}", result.diagnostics);
+    assert!(has_signal(&result, "connection_timeout"));
+    assert!(has_signal(&result, "aligned_control_fast:3/3"));
+    assert_eq!(result.confidence, Some(smugglex::model::Confidence::Medium));
 }
 
 /// Each direction's probes may only fire on a target with that desync. The two
@@ -1930,7 +1961,7 @@ async fn test_te_te_reports_the_direction() {
 }
 
 /// A CL.TE target that answers an incomplete body at once shows no timing signal.
-/// Only the byte its back-end keeps gives it away.
+/// Only the bytes its back-end keeps give it away.
 #[tokio::test]
 async fn test_second_request_desync_detected_without_timing_signal() {
     let chain = MockChain::start(ChainConfig {
@@ -1945,7 +1976,7 @@ async fn test_second_request_desync_detected_without_timing_signal() {
     assert!(result.vulnerable, "diagnostics: {:?}", result.diagnostics);
     assert!(has_signal(&result, "second_request_desync"));
     assert!(has_signal(&result, "direction:CL.TE"));
-    let plant = b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG";
+    let plant = b"Content-Length: 11\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET / ";
     let plants = chain
         .requests()
         .iter()
@@ -1971,7 +2002,7 @@ async fn test_second_request_probe_runs_for_cl_te_only() {
         let sent = chain
             .requests()
             .iter()
-            .filter(|request| request.ends_with(b"\r\n\r\n0\r\n\r\nG"))
+            .filter(|request| request.ends_with(b"\r\n\r\n0\r\n\r\nGET / "))
             .count();
         assert_eq!(sent, plants, "plants sent once {check} has run");
     }
@@ -2586,14 +2617,14 @@ async fn only_the_second_request_plant_reads_large_pages_to_the_end() {
     let log = log.lock().unwrap();
     let plants = log
         .iter()
-        .filter(|(request, _)| request.ends_with(b"0\r\n\r\nG"))
+        .filter(|(request, _)| request.ends_with(b"0\r\n\r\nGET / "))
         .count();
     assert_eq!(plants, 1, "a clean target gets a single plant");
     assert!(log.len() > plants);
     for (request, sent) in log.iter() {
         assert_eq!(
             *sent,
-            request.ends_with(b"0\r\n\r\nG"),
+            request.ends_with(b"0\r\n\r\nGET / "),
             "{:?}",
             String::from_utf8_lossy(request)
         );
@@ -2682,6 +2713,114 @@ async fn test_baseline_is_measured_once_per_scan() {
         let before = chain.requests().len();
         run_in_session(&mut session, &chain, "te-te", payloads.clone()).await;
         assert_eq!(chain.requests().len() - before, payloads.len() + 6);
+    }
+}
+
+/// A back-end that answers before it reads the body never stalls, and an
+/// application that ignores the method answers `GGET` like `GET`.
+#[tokio::test]
+async fn test_second_request_desync_does_not_depend_on_the_application() {
+    let chain = MockChain::start(ChainConfig {
+        back: Framing::TransferEncoding,
+        any_method: true,
+        ..ChainConfig::default()
+    })
+    .await;
+    let mut session = ScanSession::new(&[], &[], false);
+    let [(check, payloads), ..] = te_checks(&[], &[]);
+    let result = run_in_session(&mut session, &chain, check, payloads).await;
+
+    assert!(result.vulnerable, "{:?}", result.diagnostics);
+    assert!(has_signal(&result, "second_request_desync"));
+}
+
+/// The follow-ups reach a planted connection by chance if the front-end has one
+/// pool per thread. A hit that does not repeat is no finding, but no clean result
+/// either.
+#[tokio::test]
+async fn test_unconfirmed_second_request_desync_is_a_diagnostic() {
+    let chain = MockChain::start(ChainConfig {
+        back: Framing::TransferEncoding,
+        plants_in_reach: 1,
+        ..ChainConfig::default()
+    })
+    .await;
+    let mut session = ScanSession::new(&[], &[], false);
+    let [(check, payloads), ..] = te_checks(&[], &[]);
+    let result = run_in_session(&mut session, &chain, check, payloads).await;
+
+    assert!(!result.vulnerable, "{:?}", result.detection_signals);
+    assert_eq!(result.diagnostics, ["second_request_unconfirmed"]);
+}
+
+/// A back-end that answers early waits for the rest of the last timing probe and
+/// takes the first plant for it. The `400` for that must not pass for a refusal.
+#[tokio::test]
+async fn test_first_plant_may_hit_an_unfinished_timing_probe() {
+    let chain = MockChain::start(ChainConfig {
+        back: Framing::TransferEncoding,
+        ..ChainConfig::default()
+    })
+    .await;
+    let mut session = ScanSession::new(&[], &[], false);
+    let [(check, mut payloads), ..] = te_checks(&[], &[]);
+    payloads.truncate(1);
+    let result = run_in_session(&mut session, &chain, check, payloads).await;
+
+    assert!(result.vulnerable, "{:?}", result.diagnostics);
+    assert!(has_signal(&result, "second_request_desync"));
+}
+
+/// HAProxy 1.9 forwards `Transfer-Encoding:\x0bchunked` without understanding it.
+/// A thorough scan looks for that in the next request as well.
+#[tokio::test]
+async fn test_thorough_scan_plants_obfuscated_headers() {
+    let config = ChainConfig {
+        back: Framing::TransferEncoding,
+        te_line: "Transfer-Encoding:\x0bchunked",
+        any_method: true,
+        ..ChainConfig::default()
+    };
+    for (thorough, strict) in [(false, false), (true, false), (true, true)] {
+        let chain = MockChain::start(ChainConfig { strict, ..config }).await;
+        let mut session = ScanSession::new(&[], &[], thorough);
+        let [(check, payloads), ..] = te_checks(&[], &[]);
+        let result = run_in_session(&mut session, &chain, check, payloads).await;
+
+        assert_eq!(result.vulnerable, thorough, "{:?}", result.diagnostics);
+        if thorough {
+            assert!(has_signal(&result, "second_request_desync"));
+            assert!(has_signal(&result, "direction:CL.TE"));
+            assert_eq!(result.confidence, Some(smugglex::model::Confidence::Medium));
+            let payload = result.payload.unwrap();
+            assert!(payload.contains("\x0bchunked\r\n\r\n0\r\n\r\nGET / "));
+        } else {
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        }
+    }
+}
+
+/// A spelling that the target refuses leaves nothing behind, so it costs one
+/// request instead of four.
+#[tokio::test]
+async fn test_refused_plants_are_not_followed_up() {
+    for (strict, per_spelling, ordinary_body) in [(false, 4, 0), (true, 1, 1)] {
+        let chain = MockChain::start(ChainConfig {
+            strict,
+            ..ChainConfig::default()
+        })
+        .await;
+        let mut session = ScanSession::new(&[], &[], true);
+        let [(check, payloads), ..] = te_checks(&[], &[]);
+        let spellings = payloads.len();
+        let result = run_in_session(&mut session, &chain, check, payloads).await;
+
+        assert!(!result.vulnerable, "{:?}", result.detection_signals);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        // 6 baseline requests, the timing probes, and the plants. The plain one
+        // is accepted by both targets.
+        let plants = 4 + (spellings - 1) * per_spelling + ordinary_body;
+        assert_eq!(chain.requests().len(), 6 + spellings + plants);
     }
 }
 

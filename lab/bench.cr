@@ -30,7 +30,7 @@ MAX_CONNS_H2        =  10 # one of the HTTP/2 checks alone, over TLS
 MAX_CONNS_PARSE     =  25 # `parser-discrepancy` alone, nothing to find
 MAX_CONNS_SPLIT     =  35 # `parser-discrepancy` alone, a finding it has to confirm
 MAX_CONNS_CL0       =  10 # `cl-0` alone with a finding
-MAX_CONNS_CL0_CLEAN =   5 # `cl-0` alone: the baseline and one connection per case
+MAX_CONNS_CL0_CLEAN =   6 # `cl-0` alone: the baseline and one connection per case
 MAX_CONNS_ZERO_CL   =  12 # `0-cl` alone with a finding
 MAX_CONNS_0CL_CLEAN =   6 # `0-cl` alone: the baseline and one connection per case
 

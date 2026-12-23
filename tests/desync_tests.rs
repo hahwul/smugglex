@@ -25,6 +25,8 @@ enum Bodies {
     IgnoredInGet,
     /// None in a request with an `Expect` header.
     IgnoredWithExpect,
+    /// None behind a header whose name overflows to `Content-Length`.
+    IgnoredAfterLongName,
 }
 
 /// How the application behind all servers answers.
@@ -63,8 +65,14 @@ struct Config {
     /// How long the front waits for the back-end before it answers with 504.
     gateway_limit: Duration,
     site: Site,
-    /// The front answers a blank line in front of a request with 400.
+    /// The server with the application answers a blank line in front of a request
+    /// with 400.
     rejects_blank_lines: bool,
+    /// The front answers a request that follows one with a body with 502, as if the
+    /// back-end had hung up over that body.
+    breaks_after_body: bool,
+    /// The front answers a misspelled `Content-Length` with 400 and hangs up.
+    refuses_misspelled: bool,
     /// The front ends the connection after every answer.
     closes: bool,
     /// The front ends the connection after every answer that is an error.
@@ -83,6 +91,8 @@ const SINGLE: Config = Config {
     gateway_limit: Duration::from_secs(20),
     site: Site::Ordinary,
     rejects_blank_lines: false,
+    breaks_after_body: false,
+    refuses_misspelled: false,
     closes: false,
     closes_on_error: false,
     filters_bodies: false,
@@ -154,6 +164,7 @@ fn body_length(head: &str, rule: Bodies) -> usize {
     if rule == Bodies::Ignored
         || (rule == Bodies::IgnoredInGet && head.starts_with("GET "))
         || (rule == Bodies::IgnoredWithExpect && head.contains("\r\nExpect: "))
+        || (rule == Bodies::IgnoredAfterLongName && head.contains("\r\nContent-Length0"))
     {
         return 0;
     }
@@ -236,6 +247,7 @@ impl Target {
         let connection = self.connections.fetch_add(1, Ordering::SeqCst);
         let config = self.config;
         let mut poisoned = false;
+        let mut after_body = false;
         loop {
             let (head, blank) = client.head().await?;
             let request = {
@@ -246,12 +258,18 @@ impl Target {
             let length = body_length(&head, config.front);
             let early = config.answers_early && config.back.is_none();
             let body = client.take(if early { 0 } else { length }).await?;
+            let misspelled = ["\r\nContent-Length :", "\r\n Content-Length:"];
+            let refused =
+                config.refuses_misspelled && misspelled.iter().any(|line| head.contains(line));
             let filtered = config.filters_bodies && body.contains("HTTP/1.1");
             let away = response("404 Not Found", "?", "elsewhere");
-            let blank = blank && config.rejects_blank_lines;
+            let blank = blank && config.rejects_blank_lines && config.back.is_none();
+            let broken = after_body && config.breaks_after_body;
+            after_body = !body.is_empty();
             let answer = match config.unrest {
-                _ if blank || poisoned => response("400 Bad Request", "?", "refused"),
+                _ if blank || poisoned || refused => response("400 Bad Request", "?", "refused"),
                 _ if filtered => response("406 Not Acceptable", "?", "refused"),
+                _ if broken => response("502 Bad Gateway", "?", "broken"),
                 Unrest::BanAfter(limit, status) if request >= limit => {
                     response(status, "?", "banned")
                 }
@@ -268,6 +286,7 @@ impl Target {
             let error = !answer.starts_with("HTTP/1.1 2");
             if config.closes
                 || blank
+                || refused
                 || (config.closes_on_error && error)
                 || head.contains("Connection: close")
             {
@@ -373,7 +392,12 @@ impl Target {
 
 async fn serve_back(mut front: Connection, bodies: Bodies, config: Config) -> Option<()> {
     loop {
-        let (head, _) = front.head().await?;
+        let (head, blank) = front.head().await?;
+        if blank && config.rejects_blank_lines {
+            let answer = response("400 Bad Request", "?", "refused");
+            front.stream.write_all(answer.as_bytes()).await.ok()?;
+            return None;
+        }
         let length = body_length(&head, bodies);
         if !config.answers_early {
             front.take(length).await?;
@@ -468,6 +492,7 @@ async fn setup_variants_find_what_the_first_one_cannot() {
     for (front, back, index) in [
         (Bodies::Plain, Bodies::IgnoredInGet, 1),
         (Bodies::SpaceBeforeColon, Bodies::Plain, 2),
+        (Bodies::Plain, Bodies::IgnoredAfterLongName, 4),
     ] {
         let back = Some(back);
         let target = Target::start(Config {
@@ -479,6 +504,80 @@ async fn setup_variants_find_what_the_first_one_cannot() {
         let result = target.check().await;
         assert_finding(&result, Confidence::High, &["cl0_parsed_by_back_end"]);
         assert_eq!(result.payload_index, Some(index));
+        target.assert_others_unharmed().await;
+    }
+}
+
+/// gunicorn is such a server. The control with a blank line fails there.
+#[tokio::test]
+async fn servers_that_reject_blank_lines_are_found() {
+    let rejects_blank_lines = true;
+    for (config, confidence, signal) in [
+        (CHAIN, Confidence::High, "cl0_parsed_by_back_end"),
+        (
+            Config {
+                back: Some(Bodies::IgnoredAfterLongName),
+                ..CHAIN
+            },
+            Confidence::High,
+            "cl0_parsed_by_back_end",
+        ),
+        (
+            Config {
+                front: Bodies::Ignored,
+                ..SINGLE
+            },
+            Confidence::Medium,
+            "cl0_parsed_by_front_end",
+        ),
+    ] {
+        let target = Target::start(Config {
+            rejects_blank_lines,
+            ..config
+        })
+        .await;
+        let result = target.check().await;
+        assert_finding(&result, confidence, &[signal]);
+        target.assert_others_unharmed().await;
+    }
+}
+
+/// Every body breaks the next request here, whatever it says, and only a control
+/// without one does not.
+#[tokio::test]
+async fn back_end_that_hangs_up_over_a_body_is_clean() {
+    let target = Target::start(Config {
+        breaks_after_body: true,
+        ..SINGLE
+    })
+    .await;
+    let result = target.check().await;
+    assert!(!result.vulnerable, "{result:?}");
+    let differs = "cl0_control_differs:configured-method".to_string();
+    assert!(result.diagnostics.contains(&differs), "{result:?}");
+}
+
+/// The two misspelled cases end the connection, but the ones before them did not,
+/// so the check must go on.
+#[tokio::test]
+async fn refused_spellings_do_not_end_the_check() {
+    for (back, index) in [
+        (Bodies::Plain, None),
+        (Bodies::IgnoredAfterLongName, Some(4)),
+    ] {
+        let target = Target::start(Config {
+            back: Some(back),
+            refuses_misspelled: true,
+            ..CHAIN
+        })
+        .await;
+        let result = target.check().await;
+        assert_eq!(result.payload_index, index, "{result:?}");
+        if index.is_none() {
+            let refused = ["space-before-colon", "folded-line"]
+                .map(|c| format!("cl0_connection_not_reused:{c}"));
+            assert_clean(&result, &refused.each_ref().map(String::as_str));
+        }
         target.assert_others_unharmed().await;
     }
 }

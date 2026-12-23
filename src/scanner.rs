@@ -1,7 +1,7 @@
 use crate::error::{Result, SmugglexError};
 use crate::http::{CappedResponse, DEFAULT_BODY_CAP, send_request_bytes, send_request_capped};
 use crate::model::{CheckResult, Confidence};
-use crate::payloads::ProbeDirection;
+use crate::payloads::{PayloadTier, ProbeDirection, get_te_header_variations_for};
 use crate::utils::{export_payload, parse_status_code};
 use chrono::Utc;
 use colored::*;
@@ -81,6 +81,9 @@ pub const HEADER_REACTIVE_LIMIT: usize = 2;
 /// Diagnostic of a second-request probe that found every request answered
 /// differently, plant or not.
 pub(crate) const TARGET_STATE_CHANGED: &str = "target_state_changed";
+/// Diagnostic of a second-request probe whose first plant changed a later answer
+/// and whose second one did not.
+const SECOND_REQUEST_UNCONFIRMED: &str = "second_request_unconfirmed";
 /// Diagnostic of a check that gave up on Transfer-Encoding probes.
 pub(crate) const HEADER_REACTIVE_STALL: &str = "early_termination:header_reactive_stall";
 /// Reason given for payloads left out because of an earlier such check.
@@ -1628,11 +1631,11 @@ async fn count_structural_followup_divergence(
     (diverging, completed)
 }
 
-/// Send a request for what it leaves on the back-end connection, not for its
-/// answer. The whole response is read: hanging up early can make a proxy drop the
-/// very connection the plant is meant to poison.
-async fn send_plant(params: &PayloadCheckParams<'_>, request: &[u8]) {
-    let _ = send_request_bytes(
+/// Send a request for what it leaves on the back-end connection and return the
+/// status of its answer, if it has one. The whole response is read: hanging up
+/// early can make a proxy drop the very connection the plant is meant to poison.
+async fn send_plant(params: &PayloadCheckParams<'_>, request: &[u8]) -> Result<Option<u16>> {
+    let (response, _) = send_request_bytes(
         params.host,
         params.port,
         request,
@@ -1640,13 +1643,30 @@ async fn send_plant(params: &PayloadCheckParams<'_>, request: &[u8]) {
         params.verbose,
         params.use_tls,
     )
-    .await;
+    .await?;
+    Ok(parse_status_code(
+        response.lines().next().unwrap_or_default(),
+    ))
+}
+
+/// Whether the answer to a plant looks like a server turned it down. It has, and
+/// left nothing of it on a connection, if a request with the same body size and
+/// without the framing headers is not answered alike. A route that answers both
+/// this way objects to the body, and may well have read the plant as intended.
+fn looks_refused(status: Option<u16>) -> bool {
+    status.is_none_or(|code| matches!(code, 400..=499 | 501))
 }
 
 /// Result of the second-request probe.
 enum SecondRequestOutcome {
-    /// Follow-up requests stayed clean, or a divergence did not reproduce.
+    /// Follow-up requests stayed clean.
     Clean,
+    /// They diverged after the first plant only. That may be a blip, or a
+    /// front-end whose threads keep their own back-end connections, so that the
+    /// follow-ups reach the planted one by chance.
+    NotReproduced,
+    /// None of the first follow-up requests was answered.
+    Unanswered,
     /// Follow-ups diverged after a benign plant too: the target itself changed
     /// during the scan (blocked, rate limited), so the divergence proves nothing.
     TargetStateChanged,
@@ -1659,10 +1679,10 @@ enum SecondRequestOutcome {
 /// request on the shared proxy↔backend connection (the classic "second-request"
 /// smuggling signature).
 ///
-/// `params.attack_request` is the plant: it leaves one byte on the back-end
+/// `params.attack_request` is the plant: it leaves a few bytes on the back-end
 /// connection of a CL.TE target. `benign_plant` is the same request with both
 /// framings aligned, so it leaves nothing. The sequence is plant, benign, plant,
-/// each followed by fresh GETs:
+/// each followed by fresh GETs. The caller has just sent the first plant.
 ///
 /// - both plant sequences must diverge from the baseline, which rules out a
 ///   transient response change;
@@ -1675,24 +1695,25 @@ async fn probe_second_request_desync(
     benign_plant: &[u8],
     timing: &TimingContext,
 ) -> SecondRequestOutcome {
-    // The plant's own response is irrelevant here: the main loop has already
-    // established that the target shows no direct anomaly.
-    send_plant(params, params.attack_request).await;
     let first = count_structural_followup_divergence(params, timing).await;
-    if first.0 == 0 {
-        return SecondRequestOutcome::Clean;
+    match first {
+        (_, 0) => return SecondRequestOutcome::Unanswered,
+        (0, _) => return SecondRequestOutcome::Clean,
+        _ => {}
     }
 
-    send_plant(params, benign_plant).await;
+    // The answers to these plants are irrelevant: the main loop has already
+    // established that the target shows no direct anomaly.
+    let _ = send_plant(params, benign_plant).await;
     let benign = count_structural_followup_divergence(params, timing).await;
     if benign.0 > 0 {
         return SecondRequestOutcome::TargetStateChanged;
     }
 
-    send_plant(params, params.attack_request).await;
+    let _ = send_plant(params, params.attack_request).await;
     let second = count_structural_followup_divergence(params, timing).await;
     if second.0 == 0 {
-        return SecondRequestOutcome::Clean;
+        return SecondRequestOutcome::NotReproduced;
     }
     SecondRequestOutcome::Desync(FollowupObservation {
         diverging: first.0.min(second.0),
@@ -1915,13 +1936,23 @@ fn baseline_is_noisy(median: Duration, max: Duration) -> bool {
 /// `baseline_noisy` reflects whether the baseline carries enough variance that
 /// a pure-timing signal cannot be trusted at face value — such detections are
 /// demoted to Low so the user knows to corroborate manually.
+///
+/// `paired` tells that the probe trailed its aligned control in every round. A
+/// front-end usually waits longer for the back-end than the scanner does, so a
+/// real desync tends to end in our own timeout. Silence alone could also be a
+/// block or a lost connection; between controls that were answered it is not.
 fn compute_confidence(
     info: &VulnerabilityInfo,
     timing_threshold: u128,
     baseline_noisy: bool,
+    paired: bool,
 ) -> Confidence {
     if info.is_connection_timeout {
-        return Confidence::Low;
+        return if paired {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        };
     }
 
     let is_timeout_status = matches!(info.status_code, Some(408) | Some(504));
@@ -2035,7 +2066,12 @@ fn build_check_result(
             info,
             ..
         } = finding;
-        let confidence = compute_confidence(&info, timing_threshold, baseline_noisy);
+        let confidence = compute_confidence(
+            &info,
+            timing_threshold,
+            baseline_noisy,
+            finding.min_delta.is_some(),
+        );
         let mut detection_signals = collect_detection_signals(
             &info,
             normal_duration,
@@ -2198,58 +2234,181 @@ fn is_te_cl_check(check_name: &str) -> bool {
     check_name.eq_ignore_ascii_case("te-cl") || check_name.eq_ignore_ascii_case("te.cl")
 }
 
-/// Plant for the second-request probe and its benign twin, derived from the
-/// check's plain `Transfer-Encoding: chunked` probe. The plant carries
-/// `Content-Length: 6` over `0\r\n\r\nG`: a CL.TE back-end answers normally and
-/// keeps the `G` for the next request. The timing probes cannot serve as a plant
-/// because they leave nothing behind.
-fn second_request_plants(attack_requests: &[Vec<u8>]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
-    const PLAIN_TE_LINE: &[u8] = b"\r\nTransfer-Encoding: chunked\r\n\r\n";
-    attack_requests
-        .iter()
-        .enumerate()
-        .find_map(|(index, request)| {
-            find_bytes(request, PLAIN_TE_LINE)?;
-            let (head, _) = request.split_at(find_bytes(request, b"\r\n\r\n")? + 4);
-            let fields = content_length_fields(head);
-            declared_content_length(&fields)?;
-            let with_framing = |content_length: &[u8], body: &[u8]| {
-                replace_content_length(head, &fields, content_length, body)
-            };
-            Some((
-                index,
-                with_framing(b"6", b"0\r\n\r\nG"),
-                with_framing(b"5", b"0\r\n\r\n"),
-            ))
+/// What a plant leaves on the back-end connection: the start of a request line.
+/// The next request turns it into `GET / GET /path HTTP/1.1`, which has too many
+/// parts. Servers refuse that themselves, whereas the unknown method `GGET` that a
+/// single letter makes is up to the application, and many do not look at it. A
+/// character that no method may have would be refused at once, with nothing left
+/// for the next request.
+const PLANT_RESIDUE: &[u8] = b"GET / ";
+
+/// Residue for a route that answers `400` anyway.
+const PLANT_RESIDUE_METHOD: &[u8] = b"G";
+
+/// Plant for the second-request probe and its benign twin.
+struct Plant {
+    /// The timing probe it is derived from.
+    payload_index: usize,
+    request: Vec<u8>,
+    benign: Vec<u8>,
+}
+
+/// Plants with the Transfer-Encoding header spelled as in `techniques`, derived
+/// from the check's timing probes. Those cannot serve as plants themselves because
+/// they leave nothing behind. The body of a plant is an empty chunked message and
+/// `residue`, and its Content-Length covers both: a CL.TE back-end answers
+/// normally and keeps the residue for the next request.
+fn second_request_plants(
+    attack_requests: &[Vec<u8>],
+    techniques: &[Vec<u8>],
+    residue: &[u8],
+) -> Vec<Plant> {
+    const CHUNKED_END: &[u8] = b"0\r\n\r\n";
+    let (content_length, _) = ProbeDirection::ClTe.probe_framing();
+    let before_technique = format!("\r\nContent-Length: {content_length}\r\n");
+    let plant = |technique: &Vec<u8>| {
+        let end_of_head = [before_technique.as_bytes(), technique, b"\r\n\r\n"].concat();
+        let (payload_index, head) =
+            attack_requests
+                .iter()
+                .enumerate()
+                .find_map(|(index, request)| {
+                    let start = find_bytes(request, &end_of_head)?;
+                    Some((index, &request[..start + end_of_head.len()]))
+                })?;
+        let fields = content_length_fields(head);
+        declared_content_length(&fields)?;
+        let with_body = |body: &[u8]| {
+            replace_content_length(head, &fields, body.len().to_string().as_bytes(), body)
+        };
+        Some(Plant {
+            payload_index,
+            request: with_body(&[CHUNKED_END, residue].concat()),
+            benign: with_body(CHUNKED_END),
         })
+    };
+    techniques.iter().filter_map(plant).collect()
 }
 
 /// Fallback probe, run only when the main loop found no direct anomaly and did
 /// not early-terminate. Catches CL.TE desyncs whose attack response is itself
 /// benign and only the FOLLOWING request on the shared upstream connection is
 /// corrupted. Returns a synthesized (benign-info) finding when the follow-up
-/// probes diverge from baseline, or a diagnostic when they diverge because the
-/// target changed its answers for every request.
+/// probes diverge from baseline, or a diagnostic when they diverge only once or
+/// because the target changed its answers for every request.
+///
+/// A default scan plants the plain header only. Every further spelling costs a
+/// server that accepts it four requests, so a thorough scan adds the core
+/// techniques and not the whole corpus.
 async fn attempt_second_request_desync(
     params: &CheckParams<'_>,
     timing: &TimingContext,
+    session: &mut ScanSession,
 ) -> (Option<VulnerabilityFinding>, Option<String>) {
-    let Some((payload_index, plant, benign_plant)) = second_request_plants(&params.attack_requests)
-    else {
-        return (None, None);
-    };
-
     let baseline = &timing.baseline;
-    let payload_params = PayloadCheckParams {
-        baseline_status_codes: &baseline.status_observations,
-        ..PayloadCheckParams::new(params, &plant, timing)
+    let mut techniques = get_te_header_variations_for(PayloadTier::Core);
+    if !(session.is_shared() && session.is_thorough()) {
+        techniques.truncate(1);
+    }
+    let residue = if baseline.status_code == Some(400) {
+        PLANT_RESIDUE_METHOD
+    } else {
+        PLANT_RESIDUE
     };
-    let followup = match probe_second_request_desync(&payload_params, &benign_plant, timing).await {
-        SecondRequestOutcome::Clean => return (None, None),
-        SecondRequestOutcome::TargetStateChanged => {
-            return (None, Some(TARGET_STATE_CHANGED.to_string()));
+    let mut plants = second_request_plants(&params.attack_requests, &techniques, residue);
+    plants.retain(|plant| !session.is_header_reactive(&plant.request));
+
+    let total = plants.len();
+    let mut ordinary_body = None;
+    let mut out_of_step = true;
+    let mut unconfirmed = false;
+    let mut found = None;
+    for (position, plant) in plants.into_iter().enumerate() {
+        if params.delay > 0 && position > 0 {
+            tokio::time::sleep(Duration::from_millis(params.delay)).await;
         }
-        SecondRequestOutcome::Desync(followup) => followup,
+        if !params.verbose && total > 1 {
+            params.pb.set_message(format!(
+                "[{}/{}] checking {} (follow-up requests {}/{total})",
+                params.current_check,
+                params.total_checks,
+                params.check_name,
+                position + 1,
+            ));
+        }
+        let payload_params = PayloadCheckParams {
+            baseline_status_codes: &baseline.status_observations,
+            ..PayloadCheckParams::new(params, &plant.request, timing)
+        };
+        let send = async || match send_plant(&payload_params, &plant.request).await {
+            Err(SmugglexError::Timeout(_)) => None,
+            answer => Some(answer.ok().flatten()),
+        };
+        // `None` if the plant ran into the timeout.
+        let mut answer = send().await;
+        if answer.is_some_and(looks_refused) {
+            let ordinary = match ordinary_body {
+                Some(known) => known,
+                None => {
+                    let request = build_control_request(&plant.request);
+                    let answer = send_plant(&payload_params, request.as_bytes()).await;
+                    *ordinary_body.insert(answer.ok().flatten())
+                }
+            };
+            // A back-end that answered a timing probe before it had the whole body
+            // still waits for the rest, and takes the next request for it. That
+            // was the first plant, so it gets a second chance.
+            if out_of_step && answer != Some(ordinary) {
+                answer = send().await;
+            }
+            if let Some(status) = answer
+                && looks_refused(status)
+                && status != ordinary
+            {
+                out_of_step = false;
+                if session.record_probe(session::status_refusal(status, timing))
+                    && session.confirm_block(params, timing).await
+                {
+                    return (None, None);
+                }
+                continue;
+            }
+        }
+        out_of_step = false;
+        let stalled = answer.is_none();
+        match probe_second_request_desync(&payload_params, &plant.benign, timing).await {
+            // A back-end that waits for the rest of a plant frames it by
+            // Content-Length. That is for `te-cl` to find, and every other
+            // spelling would take the full timeout as well.
+            outcome @ (SecondRequestOutcome::Clean | SecondRequestOutcome::NotReproduced) => {
+                unconfirmed |= matches!(outcome, SecondRequestOutcome::NotReproduced);
+                if stalled {
+                    break;
+                }
+            }
+            // Every request takes the full timeout now. After a stalled plant that
+            // may be its doing, so the target must not be called blocked.
+            SecondRequestOutcome::Unanswered => {
+                if !stalled {
+                    session.confirm_block(params, timing).await;
+                }
+                break;
+            }
+            SecondRequestOutcome::TargetStateChanged => {
+                session.confirm_block(params, timing).await;
+                return (None, Some(TARGET_STATE_CHANGED.to_string()));
+            }
+            SecondRequestOutcome::Desync(followup) => {
+                found = Some((plant, followup));
+                break;
+            }
+        }
+    }
+    let Some((plant, followup)) = found else {
+        return (
+            None,
+            unconfirmed.then(|| SECOND_REQUEST_UNCONFIRMED.to_string()),
+        );
     };
 
     if params.verbose {
@@ -2273,8 +2432,8 @@ async fn attempt_second_request_desync(
         is_connection_timeout: false,
     };
     let finding = VulnerabilityFinding {
-        payload_index,
-        payload: plant,
+        payload_index: plant.payload_index,
+        payload: plant.request,
         info,
         control: None,
         followup: Some(followup),
@@ -2577,11 +2736,8 @@ pub async fn run_checks_for_type_in_session(
         && diagnostics.is_empty()
         && !session.is_blocked()
     {
-        let (finding, diagnostic) = attempt_second_request_desync(&params, &timing).await;
+        let (finding, diagnostic) = attempt_second_request_desync(&params, &timing, session).await;
         vulnerability_info = finding;
-        if diagnostic.is_some() {
-            session.confirm_block(&params, &timing).await;
-        }
         diagnostics.extend(diagnostic);
     }
 
@@ -2772,12 +2928,45 @@ mod tests {
             te_request("4", b"Transfer-Encoding : chunked", b"1\r\nZ\r\nQ\r\n\r\n"),
             te_request("4", b"Transfer-Encoding: chunked", b"1\r\nZ\r\nQ\r\n\r\n"),
         ];
-        let (index, plant, benign) = second_request_plants(&payloads).unwrap();
-        assert_eq!(index, 1, "the plant uses the plain header");
-        let te = b"Transfer-Encoding: chunked";
-        assert_eq!(plant, te_request("6", te, b"0\r\n\r\nG"));
-        assert_eq!(benign, te_request("5", te, b"0\r\n\r\n"));
-        assert!(second_request_plants(&payloads[..1]).is_none());
+        let plain = b"Transfer-Encoding: chunked".to_vec();
+        let spaced = b"Transfer-Encoding : chunked".to_vec();
+        let techniques = [plain.clone(), b"Transfer-Encoding: x".to_vec(), spaced];
+        let plants = second_request_plants(&payloads, &techniques, PLANT_RESIDUE);
+        let indices: Vec<usize> = plants.iter().map(|plant| plant.payload_index).collect();
+        assert_eq!(indices, [1, 0], "in the order of the techniques");
+        assert_eq!(
+            plants[0].request,
+            te_request("11", &plain, b"0\r\n\r\nGET / ")
+        );
+        assert_eq!(plants[0].benign, te_request("5", &plain, b"0\r\n\r\n"));
+        assert!(second_request_plants(&payloads[..1], &techniques[..1], b"G").is_empty());
+    }
+
+    /// The core corpus has spellings that end in one another, such as a folded
+    /// line with and without a header in front of it.
+    #[test]
+    fn every_core_technique_has_a_plant_of_its_own() {
+        let mut payloads = crate::payloads::get_cl_te_payloads("/", "h", "POST", &[], &[]);
+        payloads.reverse();
+        let techniques = get_te_header_variations_for(PayloadTier::Core);
+        let plants = second_request_plants(&payloads, &techniques, PLANT_RESIDUE);
+        assert_eq!(plants.len(), techniques.len());
+        let distinct: std::collections::HashSet<_> = plants.iter().map(|p| &p.request).collect();
+        assert_eq!(distinct.len(), techniques.len());
+        for plant in &plants {
+            assert!(leaves_chunked_residue(&plant.request));
+            assert!(!leaves_chunked_residue(&plant.benign));
+        }
+    }
+
+    #[test]
+    fn refused_plants_are_told_by_their_status() {
+        for status in [None, Some(400), Some(403), Some(501)] {
+            assert!(looks_refused(status), "{status:?}");
+        }
+        for status in [200, 302, 500, 502, 504] {
+            assert!(!looks_refused(Some(status)), "{status}");
+        }
     }
 
     #[test]
@@ -2785,7 +2974,10 @@ mod tests {
         // Fast target: 5ms baseline, so the strict threshold is 505ms.
         for status_code in [Some(200), Some(400), Some(408), Some(504)] {
             let info = info(900, status_code, false);
-            assert_eq!(compute_confidence(&info, 505, false), Confidence::Medium);
+            assert_eq!(
+                compute_confidence(&info, 505, false, false),
+                Confidence::Medium
+            );
         }
     }
 
@@ -3269,6 +3461,28 @@ mod tests {
     }
 
     #[test]
+    fn own_timeout_needs_paired_controls_for_medium() {
+        let info = VulnerabilityInfo {
+            status: "Connection Timeout".into(),
+            status_code: None,
+            duration: Duration::from_millis(3000),
+            body_length: BodyLength::exact(0),
+            header_fingerprint: ResponseHeaderFingerprint::default(),
+            is_connection_timeout: true,
+        };
+        for noisy in [false, true] {
+            assert_eq!(
+                compute_confidence(&info, 1200, noisy, true),
+                Confidence::Medium
+            );
+            assert_eq!(
+                compute_confidence(&info, 1200, noisy, false),
+                Confidence::Low
+            );
+        }
+    }
+
+    #[test]
     fn timing_only_demoted_to_low_on_noisy_baseline() {
         let info = VulnerabilityInfo {
             status: "HTTP/1.1 200".into(),
@@ -3279,7 +3493,10 @@ mod tests {
             is_connection_timeout: false,
         };
         // Noisy baseline, timing-only signal → Low.
-        assert_eq!(compute_confidence(&info, 1200, true), Confidence::Low);
+        assert_eq!(
+            compute_confidence(&info, 1200, true, false),
+            Confidence::Low
+        );
     }
 
     #[test]
@@ -3293,7 +3510,10 @@ mod tests {
             is_connection_timeout: false,
         };
         // 504 + timing anomaly is High regardless of baseline noise.
-        assert_eq!(compute_confidence(&info, 1200, true), Confidence::High);
+        assert_eq!(
+            compute_confidence(&info, 1200, true, false),
+            Confidence::High
+        );
     }
 
     #[test]
@@ -3308,7 +3528,10 @@ mod tests {
         };
         // 5000ms > 1200*2=2400 AND > MIN_DELAY_MS*2=2000 → extreme → High even
         // on noisy baseline.
-        assert_eq!(compute_confidence(&info, 1200, true), Confidence::High);
+        assert_eq!(
+            compute_confidence(&info, 1200, true, false),
+            Confidence::High
+        );
     }
 
     #[test]
