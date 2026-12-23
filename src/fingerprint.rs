@@ -238,29 +238,28 @@ pub async fn fingerprint_target_with_authority(
 
 /// Suggest an ordered list of check types based on the detected proxy.
 ///
-/// Returns check names in priority order based on known proxy behaviors:
-/// - Nginx: tends to use CL, making CL.TE most likely
+/// `cl-te` always comes first: the TE.CL-direction probes of the other checks are
+/// only safe once the target is known not to be vulnerable to CL.TE. The checks
+/// after it follow known proxy behaviors:
 /// - Varnish: known issues with both CL.TE and TE.CL
-/// - CloudFront: CL.TE has been historically effective
 /// - HAProxy: TE.CL issues have been documented
 pub fn suggest_checks(fingerprint: &FingerprintResult) -> Vec<&'static str> {
     match &fingerprint.detected_proxy {
         ProxyType::Nginx => vec!["cl-te", "te-te", "te-cl", "h2c", "h2", "cl-edge"],
+        ProxyType::CloudFront | ProxyType::Akamai | ProxyType::Fastly | ProxyType::Cloudflare => {
+            vec!["cl-te", "te-te", "te-cl", "h2", "h2c", "cl-edge"]
+        }
+        ProxyType::Envoy | ProxyType::Caddy => {
+            vec!["cl-te", "te-cl", "te-te", "h2", "h2c", "cl-edge"]
+        }
         ProxyType::Apache
         | ProxyType::HAProxy
         | ProxyType::Squid
         | ProxyType::IIS
-        | ProxyType::Traefik => vec!["te-cl", "cl-te", "te-te", "h2c", "h2", "cl-edge"],
-        ProxyType::CloudFront | ProxyType::Akamai | ProxyType::Fastly => {
-            vec!["cl-te", "te-te", "te-cl", "h2", "h2c", "cl-edge"]
-        }
-        ProxyType::Cloudflare => vec!["te-te", "cl-te", "te-cl", "h2", "h2c", "cl-edge"],
-        ProxyType::Envoy | ProxyType::Caddy => {
-            vec!["cl-te", "te-cl", "te-te", "h2", "h2c", "cl-edge"]
-        }
-        ProxyType::Varnish | ProxyType::ATS | ProxyType::Unknown(_) => {
-            vec!["cl-te", "te-cl", "te-te", "h2c", "h2", "cl-edge"]
-        }
+        | ProxyType::Traefik
+        | ProxyType::Varnish
+        | ProxyType::ATS
+        | ProxyType::Unknown(_) => vec!["cl-te", "te-cl", "te-te", "h2c", "h2", "cl-edge"],
     }
 }
 
@@ -372,8 +371,10 @@ mod tests {
             powered_by: None,
             raw_headers: HashMap::new(),
         };
+        // TE.CL is the documented HAProxy issue, but its probes may only follow
+        // the CL.TE ones.
         let checks = suggest_checks(&fp);
-        assert_eq!(checks[0], "te-cl");
+        assert_eq!(checks[..2], ["cl-te", "te-cl"]);
     }
 
     #[test]

@@ -15,6 +15,10 @@ use std::io::Write;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[path = "harness/chain.rs"]
+mod chain;
+use chain::{ChainConfig, Framing, MockChain};
+
 /// Helper function to start a mock HTTP server
 async fn start_test_server() -> (String, u16, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -646,4 +650,100 @@ async fn test_results_aggregation() {
     let vulnerable_count = results.iter().filter(|r| r.vulnerable).count();
     assert_eq!(vulnerable_count, 1);
     assert_eq!(results.len(), 2);
+}
+
+/// Scan a mock chain with the real binary and return its checks.
+async fn scan_chain(chain: &MockChain, extra_args: &[&str]) -> Vec<serde_json::Value> {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_smugglex"));
+    command
+        .args(["--json", "-t", "5"])
+        .args(extra_args)
+        .arg(format!("http://{}:{}/", chain.host, chain.port));
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .expect("failed to run smugglex");
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be one JSON document");
+    json["results"][0]["checks"].as_array().unwrap().clone()
+}
+
+fn find_check<'a>(checks: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+    checks
+        .iter()
+        .find(|check| check["check_type"] == name)
+        .unwrap_or_else(|| panic!("{name} is missing from the report"))
+}
+
+/// Once CL.TE is confirmed, a TE.CL-direction probe would leave a byte on the
+/// back-end connection real users share. None may be sent, and every check that
+/// held some back has to say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_te_cl_probes_withheld_after_cl_te_is_confirmed() {
+    let chain = MockChain::start(ChainConfig {
+        front: Framing::ContentLength,
+        back: Framing::TransferEncoding,
+        body_timeout: Some(std::time::Duration::from_millis(500)),
+        ban_after: None,
+        body_delay: None,
+    })
+    .await;
+    // te-cl is named first: the requested order must not matter.
+    let checks = scan_chain(&chain, &["-c", "te-cl,cl-edge,te-te,h2,h2c,cl-te"]).await;
+
+    assert_eq!(checks.len(), 6, "no check may be dropped from the report");
+    assert_eq!(checks[0]["check_type"], "cl-te");
+    assert_eq!(checks[0]["vulnerable"], true);
+    let te_cl = find_check(&checks, "te-cl");
+    assert_eq!(te_cl["vulnerable"], false);
+    assert_eq!(te_cl["diagnostics"][0], "skipped:cl_te_confirmed");
+    for name in ["te-te", "h2c", "h2", "cl-edge"] {
+        let diagnostics = &find_check(&checks, name)["diagnostics"];
+        assert!(
+            diagnostics[0]
+                .as_str()
+                .is_some_and(|d| d.starts_with("skipped_payloads:cl_te_confirmed=")),
+            "{name}: {diagnostics}"
+        );
+    }
+
+    let stranded: Vec<String> = chain
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.ends_with(b"\r\n\r\n0\r\n\r\nX") || request.ends_with(b"\r\n\r\n0\r\n\r\nG")
+        })
+        .map(|request| String::from_utf8_lossy(request).into_owned())
+        .collect();
+    assert!(stranded.is_empty(), "residue probes sent: {stranded:#?}");
+}
+
+/// The default tier sends the core set and `--thorough` the full corpus.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_thorough_selects_the_full_corpus() {
+    let mut sent = Vec::new();
+    for extra_args in [
+        &["-c", "te-cl"][..],
+        &["-c", "te-cl", "--thorough"],
+        &["-c", "te-cl", "--thorough", "--max-payloads", "30"],
+    ] {
+        let chain = MockChain::start(ChainConfig {
+            front: Framing::ContentLength,
+            back: Framing::ContentLength,
+            body_timeout: None,
+            ban_after: None,
+            body_delay: None,
+        })
+        .await;
+        let checks = scan_chain(&chain, extra_args).await;
+        assert_eq!(checks[0]["vulnerable"], false);
+        let probes = chain
+            .requests()
+            .iter()
+            .filter(|request| request.ends_with(b"\r\n\r\n0\r\n\r\nX"))
+            .count();
+        sent.push(probes);
+    }
+    let full = smugglex::payloads::get_te_cl_payloads("/", "h.test", "POST", &[], &[]).len();
+    assert_eq!(sent, [21, full, 30]);
 }

@@ -20,6 +20,24 @@ SMUGGLED
 
 The front-end processes chunks. The back-end reads only 3 bytes based on Content-Length, leaving the rest as a new request.
 
+## Detection
+
+smugglex sends a request whose body is one byte short only for a server that uses Content-Length:
+
+```
+POST / HTTP/1.1
+Content-Length: 6
+Transfer-Encoding: chunked
+
+0
+
+X
+```
+
+A front-end that reads chunks forwards the 5 bytes `0\r\n\r\n`, and the back-end waits for the sixth. Slow responses are confirmed the same way as for [CL.TE](/checks/cl-te/).
+
+On a CL.TE target, the `X` would stay on the back-end connection and corrupt the next request, which may belong to someone else. For that reason `te-cl` runs after `cl-te` and is skipped when `cl-te` finds a vulnerability.
+
 ## Run
 
 ```bash

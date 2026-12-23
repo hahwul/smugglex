@@ -468,45 +468,233 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Returns the byte length of a complete HTTP/1.1 chunked message in `body` (the
-/// index just past the terminating CRLF-CRLF), or `None` if it is not yet
-/// complete. A run of size-prefixed chunks ends in a zero-size chunk whose
-/// (possibly empty) trailer section is terminated by CRLF. Tolerates chunk
-/// extensions (`;ext`) and trailer headers.
-fn chunked_body_end(body: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    loop {
-        let rel = find_subsequence(&body[i..], b"\r\n")?; // size line not fully received
-        let line_end = i + rel; // index of the '\r' ending the size line
-        // Chunk size is hex, optionally followed by ';'-delimited extensions.
-        let size_tok = body[i..line_end]
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or(&[])
-            .trim_ascii();
-        let size = std::str::from_utf8(size_tok)
-            .ok()
-            .and_then(|s| usize::from_str_radix(s, 16).ok())?; // malformed — defer
-        if size == 0 {
-            // Last chunk: complete once the terminating CRLF-CRLF of the trailer
-            // section has arrived (zero or more trailer headers in between).
-            return find_subsequence(&body[line_end..], b"\r\n\r\n").map(|p| line_end + p + 4);
+/// What the chunked decoder expects at its current position.
+enum ChunkedState {
+    /// The CRLF ending the size line that starts at `line_start`.
+    SizeLine { line_start: usize },
+    /// Chunk data occupying `start..end`, then its CRLF.
+    Data { start: usize, end: usize },
+    /// The CRLF-CRLF ending the trailer section. The search starts at the CRLF
+    /// of the zero-size line, so an empty trailer section matches too.
+    Trailers,
+    /// Framing that can never complete. The read ends at EOF, on the timeout or
+    /// at `MAX_RESPONSE_BYTES`.
+    Malformed,
+}
+
+/// Incremental reader of an HTTP/1.1 chunked body. A run of size-prefixed
+/// chunks ends in a zero-size chunk whose (possibly empty) trailer section is
+/// terminated by CRLF. Tolerates chunk extensions (`;ext`) and trailer headers.
+struct ChunkedProgress {
+    state: ChunkedState,
+    /// Every terminator starting before this offset has already been ruled out.
+    searched: usize,
+    /// Data bytes in the chunks received so far, excluding the current one.
+    decoded: usize,
+    /// Offset at which the decoded data reaches the body cap, once the chunk
+    /// holding that byte has been announced.
+    cap_offset: Option<usize>,
+}
+
+impl ChunkedProgress {
+    fn new() -> Self {
+        Self {
+            state: ChunkedState::SizeLine { line_start: 0 },
+            searched: 0,
+            decoded: 0,
+            cap_offset: None,
         }
-        // Treat an overflowing chunk offset as incomplete framing.
-        let data_start = line_end.checked_add(2)?;
-        let data_end = data_start.checked_add(size)?;
-        let next = data_end.checked_add(2)?;
-        if next > body.len() || body.get(data_end..next) != Some(b"\r\n") {
-            return None;
+    }
+
+    /// Like [`find_subsequence`], resuming where the previous search stopped.
+    fn find_next(&mut self, body: &[u8], needle: &[u8]) -> Option<usize> {
+        let found = find_subsequence(&body[self.searched..], needle).map(|i| self.searched + i);
+        if found.is_none() {
+            // The needle may be split across this read and the next one.
+            self.searched = self
+                .searched
+                .max((body.len() + 1).saturating_sub(needle.len()));
         }
-        i = next;
+        found
+    }
+
+    /// Consume what `body` holds beyond the previous call. Returns the length of
+    /// the complete chunked message (the index just past the terminating
+    /// CRLF-CRLF), or `None` while it is incomplete or if it is malformed.
+    fn advance(&mut self, body: &[u8], body_cap: Option<usize>) -> Option<usize> {
+        loop {
+            match self.state {
+                ChunkedState::SizeLine { line_start } => {
+                    let line_end = self.find_next(body, b"\r\n")?;
+                    // Chunk size is hex, optionally followed by ';'-delimited extensions.
+                    let size = body[line_start..line_end]
+                        .split(|&b| b == b';')
+                        .next()
+                        .and_then(|token| std::str::from_utf8(token.trim_ascii()).ok())
+                        .and_then(|token| usize::from_str_radix(token, 16).ok());
+                    let start = line_end + 2;
+                    self.state = match size {
+                        Some(0) => {
+                            self.searched = line_end;
+                            ChunkedState::Trailers
+                        }
+                        // An overflowing chunk end can never be received.
+                        Some(size) => match start.checked_add(size) {
+                            Some(end) if end.checked_add(2).is_some() => {
+                                if let Some(missing) =
+                                    body_cap.and_then(|cap| cap.checked_sub(self.decoded))
+                                    && missing <= size
+                                    && self.cap_offset.is_none()
+                                {
+                                    self.cap_offset = Some(start + missing);
+                                }
+                                ChunkedState::Data { start, end }
+                            }
+                            _ => ChunkedState::Malformed,
+                        },
+                        None => ChunkedState::Malformed,
+                    };
+                }
+                ChunkedState::Data { start, end } => {
+                    let terminator = body.get(end..end + 2)?;
+                    self.decoded += end - start;
+                    self.searched = end + 2;
+                    self.state = if terminator == b"\r\n" {
+                        ChunkedState::SizeLine {
+                            line_start: end + 2,
+                        }
+                    } else {
+                        ChunkedState::Malformed
+                    };
+                }
+                ChunkedState::Trailers => {
+                    return self.find_next(body, b"\r\n\r\n").map(|i| i + 4);
+                }
+                ChunkedState::Malformed => return None,
+            }
+        }
+    }
+}
+
+/// Body of a response whose header block has been received.
+enum BodyProgress {
+    /// The response ends at its header block, whatever its headers claim.
+    None,
+    ContentLength(usize),
+    Chunked(ChunkedProgress),
+    ReadToClose,
+}
+
+/// How much of a response a buffer holds.
+#[derive(Debug, PartialEq, Eq)]
+enum ResponseStatus {
+    /// More bytes are needed. A [`BodyFraming::ReadToClose`] response stays here
+    /// until EOF.
+    Incomplete,
+    /// The response occupies this many bytes at the front of the buffer.
+    Complete(usize),
+    /// The body is longer than the cap; this prefix holds the headers and
+    /// exactly the capped amount of body data.
+    Capped(usize),
+}
+
+/// Tracks one response at the front of a buffer that only grows at its end, so
+/// each read costs only the bytes it added. Rescanning from the start of the
+/// buffer on every read made large responses quadratic.
+struct ResponseProgress {
+    head_request: bool,
+    /// Stop once this many bytes of body data have arrived; `None` reads it all.
+    body_cap: Option<usize>,
+    /// No header terminator starts before this offset.
+    searched: usize,
+    /// Offset just past the header block, once received, and the body after it.
+    head: Option<(usize, BodyProgress)>,
+}
+
+impl ResponseProgress {
+    fn new(head_request: bool, body_cap: Option<usize>) -> Self {
+        Self {
+            head_request,
+            body_cap,
+            searched: 0,
+            head: None,
+        }
+    }
+
+    /// Re-evaluate the response after `buf` grew.
+    fn advance(&mut self, buf: &[u8]) -> ResponseStatus {
+        if self.head.is_none() {
+            let Some(found) = find_subsequence(&buf[self.searched..], b"\r\n\r\n") else {
+                // The terminator may be split across this read and the next one.
+                self.searched = buf.len().saturating_sub(3);
+                return ResponseStatus::Incomplete;
+            };
+            let pos = self.searched + found;
+            self.head = Some((pos + 4, body_progress(&buf[..pos], self.head_request)));
+        }
+        let Some((header_end, body_progress)) = &mut self.head else {
+            return ResponseStatus::Incomplete;
+        };
+        let header_end = *header_end;
+        let body = &buf[header_end..];
+
+        // `end` is where the message ends if it is complete, `cap_offset` where
+        // the cap falls if the body reaches past it; both relative to `body`.
+        let (end, cap_offset) = match body_progress {
+            BodyProgress::None => (Some(0), None),
+            BodyProgress::ContentLength(length) => {
+                let length = *length;
+                (
+                    (body.len() >= length).then_some(length),
+                    self.body_cap.filter(|&cap| length > cap),
+                )
+            }
+            BodyProgress::Chunked(chunked) => {
+                let end = chunked.advance(body, self.body_cap);
+                // A complete body of exactly the capped size is not cut.
+                let fits = end.is_some() && self.body_cap.is_none_or(|cap| chunked.decoded <= cap);
+                (end, chunked.cap_offset.filter(|_| !fits))
+            }
+            BodyProgress::ReadToClose => (None, self.body_cap),
+        };
+        // The cap comes first so that a body longer than the cap is always cut at
+        // the same place, no matter how the network happened to segment it.
+        if let Some(cap_offset) = cap_offset
+            && body.len() >= cap_offset
+        {
+            return ResponseStatus::Capped(header_end + cap_offset);
+        }
+        end.map_or(ResponseStatus::Incomplete, |end| {
+            ResponseStatus::Complete(header_end + end)
+        })
+    }
+}
+
+/// Decide what follows a response header block (the bytes before its CRLF-CRLF).
+fn body_progress(header_block: &[u8], head_request: bool) -> BodyProgress {
+    let header = String::from_utf8_lossy(header_block);
+    let status_code = crate::utils::parse_status_code(header.lines().next().unwrap_or_default());
+    // Informational responses, especially `100 Continue`, terminate at the
+    // header block and do not carry the final response body.  Treating them as
+    // read-to-close would make an Expect-based probe wait until the socket
+    // timeout and lose the opportunity to send the request body.
+    if is_interim_response(header_block)
+        || head_request
+        || matches!(status_code, Some(101 | 204 | 205 | 304))
+    {
+        return BodyProgress::None;
+    }
+    match detect_framing(header_block) {
+        BodyFraming::ContentLength(length) => BodyProgress::ContentLength(length),
+        BodyFraming::Chunked => BodyProgress::Chunked(ChunkedProgress::new()),
+        BodyFraming::ReadToClose => BodyProgress::ReadToClose,
     }
 }
 
 /// True once `body` holds a complete chunked message.
 #[cfg(test)]
 fn chunked_body_complete(body: &[u8]) -> bool {
-    chunked_body_end(body).is_some()
+    ChunkedProgress::new().advance(body, None).is_some()
 }
 
 /// If `buf` starts with a complete HTTP/1.x response, return its total byte
@@ -517,29 +705,11 @@ fn response_complete_len(buf: &[u8]) -> Option<usize> {
     response_complete_len_for(buf, false)
 }
 
+#[cfg(test)]
 fn response_complete_len_for(buf: &[u8], head_request: bool) -> Option<usize> {
-    let pos = find_subsequence(buf, b"\r\n\r\n")?;
-    let header_end = pos + 4;
-    let header = String::from_utf8_lossy(&buf[..pos]);
-    let status_line = header.lines().next().unwrap_or_default();
-    let status_code = crate::utils::parse_status_code(status_line);
-    // Informational responses, especially `100 Continue`, terminate at the
-    // header block and do not carry the final response body.  Treating them as
-    // read-to-close would make an Expect-based probe wait until the socket
-    // timeout and lose the opportunity to send the request body.
-    if is_interim_response(&buf[..pos])
-        || head_request
-        || matches!(status_code, Some(101 | 204 | 205 | 304))
-    {
-        return Some(header_end);
-    }
-    match detect_framing(&buf[..pos]) {
-        BodyFraming::ContentLength(n) => {
-            let total = header_end.checked_add(n)?;
-            (buf.len() >= total).then_some(total)
-        }
-        BodyFraming::Chunked => chunked_body_end(&buf[header_end..]).map(|l| header_end + l),
-        BodyFraming::ReadToClose => None,
+    match ResponseProgress::new(head_request, None).advance(buf) {
+        ResponseStatus::Complete(end) => Some(end),
+        ResponseStatus::Incomplete | ResponseStatus::Capped(_) => None,
     }
 }
 
@@ -563,6 +733,29 @@ fn is_interim_response(header_block: &[u8]) -> bool {
 /// 32 MiB is far beyond any response this scanner needs to inspect.
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
+/// One response as read from the wire.
+struct FramedResponse {
+    /// Status line, headers and the body as framed on the wire.
+    bytes: Vec<u8>,
+    /// Set when reading stopped at the body cap.
+    cut: Option<BodyCut>,
+}
+
+/// What is known about a body that was not read to its end.
+struct BodyCut {
+    /// The length the response declared, or the data bytes kept if it did not.
+    body_length: usize,
+    /// Whether `body_length` was declared rather than counted up to the cap.
+    declared: bool,
+}
+
+fn response_too_large() -> SmugglexError {
+    SmugglexError::HttpRequest(format!(
+        "HTTP response exceeds the {} byte limit",
+        MAX_RESPONSE_BYTES
+    ))
+}
+
 /// Read one complete HTTP/1.x response, carrying any bytes that belong to the
 /// *next* response in `carry` so the connection can be read again. This is what
 /// makes response-queue capture work: when a smuggled request's response arrives
@@ -573,17 +766,51 @@ async fn read_one_framed_for<S: AsyncRead + Unpin + ?Sized>(
     carry: &mut Vec<u8>,
     head_request: bool,
 ) -> Result<Option<Vec<u8>>> {
+    let response = read_one_capped_for(stream, carry, head_request, None).await?;
+    Ok(response.map(|response| response.bytes))
+}
+
+/// [`read_one_framed_for`] with an optional limit on the body. After a response
+/// that was cut, the stream is in the middle of a message and cannot be read
+/// again.
+async fn read_one_capped_for<S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S,
+    carry: &mut Vec<u8>,
+    head_request: bool,
+    body_cap: Option<usize>,
+) -> Result<Option<FramedResponse>> {
+    let mut progress = ResponseProgress::new(head_request, body_cap);
     let mut tmp = [0u8; 8192];
     loop {
-        if let Some(end) = response_complete_len_for(carry, head_request) {
-            if end > MAX_RESPONSE_BYTES {
-                return Err(SmugglexError::HttpRequest(format!(
-                    "HTTP response exceeds the {} byte limit",
-                    MAX_RESPONSE_BYTES
-                )));
+        // Check the response boundary before applying the limit so later bytes stay in `carry`.
+        match progress.advance(carry) {
+            ResponseStatus::Complete(end) => {
+                if end > MAX_RESPONSE_BYTES {
+                    return Err(response_too_large());
+                }
+                return Ok(Some(FramedResponse {
+                    bytes: carry.drain(..end).collect(),
+                    cut: None,
+                }));
             }
-            let resp = carry.drain(..end).collect();
-            return Ok(Some(resp));
+            ResponseStatus::Capped(end) => {
+                let declared = match progress.head {
+                    Some((_, BodyProgress::ContentLength(length))) => Some(length),
+                    _ => None,
+                };
+                return Ok(Some(FramedResponse {
+                    bytes: carry.drain(..end).collect(),
+                    cut: Some(BodyCut {
+                        body_length: declared.or(body_cap).unwrap_or_default(),
+                        declared: declared.is_some(),
+                    }),
+                }));
+            }
+            ResponseStatus::Incomplete => {}
+        }
+        // A truncated response would leave the next read in the middle of the same message.
+        if carry.len() > MAX_RESPONSE_BYTES {
+            return Err(response_too_large());
         }
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
@@ -591,62 +818,48 @@ async fn read_one_framed_for<S: AsyncRead + Unpin + ?Sized>(
             if carry.is_empty() {
                 return Ok(None);
             }
-            if carry.len() > MAX_RESPONSE_BYTES {
-                return Err(SmugglexError::HttpRequest(format!(
-                    "HTTP response exceeds the {} byte limit",
-                    MAX_RESPONSE_BYTES
-                )));
-            }
-            let Some(header_end) = find_subsequence(carry, b"\r\n\r\n") else {
-                return Err(SmugglexError::HttpRequest(
+            return match progress.head {
+                None => Err(SmugglexError::HttpRequest(
                     "HTTP response ended before its headers were complete".to_string(),
-                ));
-            };
-            return match detect_framing(&carry[..header_end]) {
-                BodyFraming::ContentLength(_) | BodyFraming::Chunked => {
+                )),
+                Some((_, BodyProgress::ContentLength(_) | BodyProgress::Chunked(_))) => {
                     Err(SmugglexError::HttpRequest(
                         "HTTP response ended before its body was complete".to_string(),
                     ))
                 }
-                BodyFraming::ReadToClose => Ok(Some(std::mem::take(carry))),
+                Some((_, BodyProgress::ReadToClose | BodyProgress::None)) => {
+                    Ok(Some(FramedResponse {
+                        bytes: std::mem::take(carry),
+                        cut: None,
+                    }))
+                }
             };
         }
         carry.extend_from_slice(&tmp[..n]);
-        // Check the response boundary before applying the cap so later bytes stay in `carry`.
-        if let Some(end) = response_complete_len_for(carry, head_request) {
-            if end > MAX_RESPONSE_BYTES {
-                return Err(SmugglexError::HttpRequest(format!(
-                    "HTTP response exceeds the {} byte limit",
-                    MAX_RESPONSE_BYTES
-                )));
-            }
-            let response = carry.drain(..end).collect();
-            return Ok(Some(response));
-        }
-        // A truncated response would leave the next read in the middle of the same message.
-        if carry.len() > MAX_RESPONSE_BYTES {
-            return Err(SmugglexError::HttpRequest(format!(
-                "HTTP response exceeds the {} byte limit",
-                MAX_RESPONSE_BYTES
-            )));
-        }
     }
 }
 
 /// Read one final response, discarding any informational responses that
 /// precede it (for example `100 Continue`). This is used by the ordinary
 /// request path when a caller supplied an Expect header; the dedicated
-/// two-phase probe keeps those interim responses instead.
+/// two-phase probe keeps those interim responses instead. A peer that closes
+/// without answering yields an empty response.
 async fn read_one_final_response_for<S: AsyncRead + Unpin + ?Sized>(
     stream: &mut S,
     head_request: bool,
-) -> Result<Vec<u8>> {
+    body_cap: Option<usize>,
+) -> Result<FramedResponse> {
     let mut carry = Vec::new();
     loop {
-        let Some(response) = read_one_framed_for(stream, &mut carry, head_request).await? else {
-            return Ok(Vec::new());
+        let Some(response) =
+            read_one_capped_for(stream, &mut carry, head_request, body_cap).await?
+        else {
+            return Ok(FramedResponse {
+                bytes: Vec::new(),
+                cut: None,
+            });
         };
-        if !is_interim_response(&response) {
+        if !is_interim_response(&response.bytes) {
             return Ok(response);
         }
     }
@@ -987,6 +1200,9 @@ pub async fn send_request(
 /// Sends a raw HTTP request supplied as exact bytes and returns the response and
 /// duration. This is the byte-accurate path: the payload is written to the socket
 /// verbatim, so obfuscation bytes that are not valid UTF-8 survive to the wire.
+///
+/// The whole body is read. Use [`send_request_capped`] when only the status,
+/// headers, timing and body length matter.
 pub async fn send_request_bytes(
     host: &str,
     port: u16,
@@ -995,6 +1211,136 @@ pub async fn send_request_bytes(
     verbose: bool,
     use_tls: bool,
 ) -> Result<(String, Duration)> {
+    let exchange = run_exchange(host, port, request, timeout, verbose, use_tls, None).await?;
+    Ok((exchange.response, exchange.duration))
+}
+
+/// Default body cap for [`send_request_capped`]. Large enough that ordinary
+/// error pages, API answers and most HTML documents are still read whole, so
+/// their lengths stay exact under every framing.
+pub const DEFAULT_BODY_CAP: usize = 64 * 1024;
+
+/// Response returned by [`send_request_capped`].
+#[derive(Debug, Clone)]
+pub struct CappedResponse {
+    /// Status line, headers and up to the cap of body data, as framed on the
+    /// wire. Empty if the peer closed the connection without answering.
+    pub response: String,
+    /// Time from before the connection was opened until the response was complete
+    /// or the cap was reached.
+    pub duration: Duration,
+    /// Body length for comparisons. Do not measure `response` instead: that is
+    /// wrong for a truncated body.
+    pub body_length: usize,
+    /// Whether the body was cut short at the cap.
+    pub truncated: bool,
+    /// Whether `body_length` describes the whole body. False only for a truncated
+    /// body without a `Content-Length`, where `body_length` equals the cap and is
+    /// a lower bound: the real body may be any size from there up.
+    pub body_length_exact: bool,
+}
+
+/// Sends a raw HTTP request like [`send_request_bytes`] but stops reading once
+/// `body_cap` bytes of body data have arrived, then closes the connection.
+///
+/// # Do not use this to plant state on a back-end connection
+///
+/// Closing the connection before the body is read can make a reverse proxy drop
+/// its upstream connection. A request that is meant to leave bytes behind on
+/// that connection (the "plant" of a second-request probe) would then destroy
+/// the very state it created, so it must go through [`send_request_bytes`]. The
+/// capped read is fine for baselines, timing probes, controls and follow-up
+/// observations.
+///
+/// # Body length
+///
+/// * Complete body: the length the scanner computes from the full response, with
+///   chunk framing removed.
+/// * Truncated, `Content-Length`: the declared length.
+/// * Truncated, chunked or read-to-close: the cap, a lower bound flagged by
+///   [`CappedResponse::body_length_exact`]. If the smaller side of a comparison
+///   is a lower bound, the comparison says nothing about a difference.
+///
+/// A body longer than `body_cap` is always truncated, however the network
+/// segmented it, so repeated probes of one page report the same length. (For a
+/// body of exactly `body_cap` bytes without a declared length only the flags can
+/// vary.)
+///
+/// The full-response computation counts a byte that is not valid UTF-8 as the
+/// three bytes of its replacement character, while a truncated body is counted
+/// in real bytes. Pages in a legacy encoding therefore look larger just below
+/// the cap than just above it.
+///
+/// The cap limits what is read here. The peer may already have sent more, up to
+/// what the socket buffers hold, before it notices the close.
+///
+/// # Duration
+///
+/// For a response within the cap this is the same measurement as
+/// [`send_request_bytes`]. For a truncated one it is the time to reach the cap.
+/// Everything a desync can delay (connection, request delivery and the wait for
+/// the response to start) is still included; only the transfer of the remaining
+/// body is left out, which depends on bandwidth and page size. Both sides of a
+/// timing comparison must use this function with the same cap, because a
+/// full-body duration on one side would skew the threshold.
+///
+/// # Errors
+///
+/// The same as [`send_request_bytes`], except that nothing past the cap is
+/// observed: a body that stalls, breaks off or exceeds the full-body size limit
+/// after the cap was reached is a successful, truncated response.
+pub async fn send_request_capped(
+    host: &str,
+    port: u16,
+    request: &[u8],
+    timeout: u64,
+    verbose: bool,
+    use_tls: bool,
+    body_cap: usize,
+) -> Result<CappedResponse> {
+    let exchange = run_exchange(
+        host,
+        port,
+        request,
+        timeout,
+        verbose,
+        use_tls,
+        Some(body_cap),
+    )
+    .await?;
+    let (body_length, body_length_exact) = match &exchange.cut {
+        Some(cut) => (cut.body_length, cut.declared),
+        None => (
+            crate::scanner::response_body_length(&exchange.response),
+            true,
+        ),
+    };
+    Ok(CappedResponse {
+        body_length,
+        body_length_exact,
+        truncated: exchange.cut.is_some(),
+        response: exchange.response,
+        duration: exchange.duration,
+    })
+}
+
+/// Outcome of one request/response exchange on a fresh connection.
+struct Exchange {
+    response: String,
+    duration: Duration,
+    cut: Option<BodyCut>,
+}
+
+/// Shared implementation of [`send_request_bytes`] and [`send_request_capped`].
+async fn run_exchange(
+    host: &str,
+    port: u16,
+    request: &[u8],
+    timeout: u64,
+    verbose: bool,
+    use_tls: bool,
+    body_cap: Option<usize>,
+) -> Result<Exchange> {
     if verbose {
         println!("\n{}", "--- REQUEST ---".bold().blue());
         // The request may contain non-UTF-8 obfuscation bytes; render lossily for
@@ -1015,7 +1361,7 @@ pub async fn send_request_bytes(
         request_fully_sent = true;
         // Read exactly one final HTTP/1.x response, skipping informational
         // responses such as 100 Continue.
-        read_one_final_response_for(&mut *stream, is_head_request(request)).await
+        read_one_final_response_for(&mut *stream, is_head_request(request), body_cap).await
     })
     .await;
     let result = match outcome {
@@ -1036,16 +1382,23 @@ pub async fn send_request_bytes(
         }
     };
 
-    let response_str = bytes_to_string(result);
+    let response = bytes_to_string(result.bytes);
 
     let duration = start.elapsed();
 
     if verbose {
         println!("\n{}", "--- RESPONSE ---".bold().blue());
-        println!("{}", response_str.white());
+        println!("{}", response.white());
+        if result.cut.is_some() {
+            println!("{}", "--- BODY TRUNCATED ---".bold().blue());
+        }
     }
 
-    Ok((response_str, duration))
+    Ok(Exchange {
+        response,
+        duration,
+        cut: result.cut,
+    })
 }
 
 #[cfg(test)]
@@ -1557,10 +1910,10 @@ kJ8CRz+khnaPy0Io4PLR\n\
     async fn read_one_final_response_skips_informational_response() {
         let data = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
         let mut slice: &[u8] = data;
-        let out = read_one_final_response_for(&mut slice, false)
+        let out = read_one_final_response_for(&mut slice, false, None)
             .await
             .unwrap();
-        assert_eq!(out, &data[b"HTTP/1.1 100 Continue\r\n\r\n".len()..]);
+        assert_eq!(out.bytes, &data[b"HTTP/1.1 100 Continue\r\n\r\n".len()..]);
     }
 
     #[tokio::test]
@@ -1624,5 +1977,135 @@ kJ8CRz+khnaPy0Io4PLR\n\
             .await
             .unwrap();
         assert_eq!(third, None, "EOF with empty carry yields None");
+    }
+
+    /// Responses covering every framing, used to check the incremental scan.
+    fn sample_responses() -> Vec<Vec<u8>> {
+        [
+            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nHello, World",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=b\r\nhe\r\nl\r\nA\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nHello, World",
+            "HTTP/1.1 204 No Content\r\nContent-Length: 12\r\n\r\nHello, World",
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
+        ]
+        .iter()
+        .map(|response| response.as_bytes().to_vec())
+        .collect()
+    }
+
+    /// First conclusive status when `data` arrives in reads of `step` bytes.
+    fn scan_in_steps(
+        data: &[u8],
+        step: usize,
+        head_request: bool,
+        body_cap: Option<usize>,
+    ) -> ResponseStatus {
+        let mut progress = ResponseProgress::new(head_request, body_cap);
+        let mut received = 0;
+        loop {
+            received = (received + step).min(data.len());
+            let status = progress.advance(&data[..received]);
+            if status != ResponseStatus::Incomplete || received == data.len() {
+                return status;
+            }
+        }
+    }
+
+    #[test]
+    fn response_scan_does_not_depend_on_segmentation() {
+        for data in sample_responses() {
+            for head_request in [false, true] {
+                for body_cap in [None, Some(0), Some(1), Some(4), Some(7), Some(100)] {
+                    let whole = scan_in_steps(&data, data.len(), head_request, body_cap);
+                    for step in 1..data.len() {
+                        assert_eq!(
+                            scan_in_steps(&data, step, head_request, body_cap),
+                            whole,
+                            "step {step}, cap {body_cap:?}, HEAD {head_request}: {}",
+                            String::from_utf8_lossy(&data)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn response_scan_cuts_chunked_body_at_decoded_cap() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let data = format!("{head}5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n");
+        // The cap counts data bytes, not the framing around them.
+        let kept = format!("{head}5\r\nhello\r\n5\r\nwo");
+        assert_eq!(
+            scan_in_steps(data.as_bytes(), data.len(), false, Some(7)),
+            ResponseStatus::Capped(kept.len())
+        );
+        // A body of exactly the capped size is complete.
+        assert_eq!(
+            scan_in_steps(data.as_bytes(), data.len(), false, Some(10)),
+            ResponseStatus::Complete(data.len())
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_read_consumes_at_most_one_buffer_past_the_cap() {
+        const CAP: usize = 64 * 1024;
+        const BODY: usize = 4 * 1024 * 1024;
+        let body = "A".repeat(BODY);
+        for (head, body, body_length) in [
+            (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n"),
+                body.clone(),
+                BODY,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_string(),
+                format!("{BODY:x}\r\n{body}\r\n0\r\n\r\n"),
+                CAP,
+            ),
+            ("HTTP/1.1 200 OK\r\n\r\n".to_string(), body.clone(), CAP),
+        ] {
+            let data = format!("{head}{body}").into_bytes();
+            let mut slice: &[u8] = &data;
+            let response = read_one_final_response_for(&mut slice, false, Some(CAP))
+                .await
+                .unwrap();
+            let consumed = data.len() - slice.len();
+            assert!(
+                consumed <= head.len() + CAP + 8192,
+                "read {consumed} bytes for {head:?}"
+            );
+            assert_eq!(response.cut.unwrap().body_length, body_length);
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_request_stalled_in_tls_setup_is_not_a_response_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let result = send_request_capped(
+            "127.0.0.1",
+            port,
+            b"GET / HTTP/1.1\r\nHost: example\r\n\r\n",
+            1,
+            false,
+            true,
+            DEFAULT_BODY_CAP,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(SmugglexError::RequestDeliveryTimeout(_))),
+            "a stalled TLS handshake must not look like a response timeout"
+        );
+        server.await.unwrap();
     }
 }

@@ -34,12 +34,17 @@ description = "smugglex command-line options and defaults"
 | `--fingerprint` | | Enable proxy fingerprinting |
 | `--fuzz` | | Enable mutation-based fuzzing |
 | `--fuzz-seed` | 42 | Mutation seed for reproducibility |
+| `--thorough` | | Send the full payload corpus instead of the core technique set |
 | `--max-payloads` | | Maximum payloads to test per check type |
 | `--baseline-count` | 3 | Number of baseline requests for timing measurement |
 
 Available checks: `cl-te`, `te-cl`, `te-te`, `h2c`, `h2`, `cl-edge`, `cl-0`, `0-cl`, `parser-discrepancy`, `h2-downgrade`
 
 With no `--checks`, smugglex runs the default set — `cl-te`, `te-cl`, `te-te`, `h2c`, `h2`, `cl-edge` (plus `h2-downgrade` on `https` targets). The stateful/differential checks (`cl-0`, `0-cl`, `parser-discrepancy`) are opt-in and run only when named explicitly.
+
+By default, `cl-te`, `te-cl` and `te-te` send a core set with one technique per distinct parser behavior. `--thorough` sends every known variation, almost five times as many payloads for these checks. The other checks always send all their payloads. `--fuzz` and `--max-payloads` apply to whichever set is active. `te-te` tests the CL.TE direction before the TE.CL direction, so a low `--max-payloads` can leave the second direction untested.
+
+`cl-te` always runs first, also with `--fingerprint`. If it finds a vulnerability, `te-cl` is skipped, and other checks leave out payloads that would corrupt other users' requests on that target. The report lists both under `diagnostics`.
 
 `cl-0` is an opt-in same-connection response-queue probe. It requires a control sequence and repeated response shift before reporting a finding.
 
@@ -107,6 +112,9 @@ smugglex --raw-request request.txt -H "X-Collab: abcd.oastify.com"
 
 # Route through a proxy (e.g., Burp Suite)
 smugglex -x http://127.0.0.1:8080 https://target.com
+
+# Every known obfuscation variant
+smugglex --thorough https://target.com
 
 # Quick scan with limited payloads
 smugglex --max-payloads 10 https://target.com

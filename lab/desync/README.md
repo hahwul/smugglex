@@ -71,18 +71,20 @@ cargo build --release
 ```
 
 Expected (vulnerable `:8080`): the scan reports the chain as vulnerable (exit
-code `1`) via two complementary pathways:
+code `1`):
 
-- The **`cl-te`** check fires through the **second-request probe**
-  (`second_request_desync`, `followup_divergence`, medium confidence). The
-  CL.TE attack body (`0\r\n\r\nG`) carries a *complete* chunk, so the attack
-  request itself gets a clean, fast `200` — no timing or status anomaly. The
-  surplus `G` poisons the shared backend connection, so the *next* request is
-  reframed (`GGET …` → backend `405`), which the probe observes as follow-up
-  divergence from the baseline.
-- The **`te-cl`** check fires through `status_504` and a multi-second
-  `timing_anomaly`: its incomplete-chunk payloads leave the TE backend blocked
-  reading a truncated chunk until the frontend's `UPSTREAM_TIMEOUT` fires (504).
+- The **`cl-te`** check fires with high confidence through `status_504` and a
+  multi-second `timing_anomaly`. The front-end forwards only the first 4 body
+  bytes (`1\r\nZ`), which leaves the TE backend blocked in the middle of a chunk
+  until the frontend's `UPSTREAM_TIMEOUT` fires (504). The control request keeps
+  the same headers with consistent framing and is fast every time
+  (`aligned_control_fast:3/3`).
+- The **`te-cl`** check is not run (`skipped:cl_te_confirmed`): its probes would
+  leave a byte on the shared backend connection.
+- **`te-te`**, **`h2c`**, **`h2`** and **`cl-edge`** report the same desync with
+  `direction:CL.TE`, because each of them has a payload with the plain header.
+  Every check confirms on its own and waits for 504s, so a full scan takes about
+  two minutes. `-c cl-te` is enough to see the finding.
 
 The smuggle exploit prints `CL.TE [TE:plain]: [200, 405, 405, …]` and
 `Smuggle delivered`.

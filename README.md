@@ -76,6 +76,7 @@ For detailed usage and options, see [Usage Guide](https://smugglex.hahwul.com/us
 ```bash
 smugglex https://target.com -v -o results.json
 cat urls.txt | smugglex --exit-first
+smugglex --thorough https://target.com   # full payload corpus instead of the core set
 ```
 
 ## For AI Agents, Scripts & CI

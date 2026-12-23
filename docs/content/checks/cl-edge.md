@@ -8,8 +8,11 @@ This check looks for inconsistent parsing of malformed or ambiguous `Content-Len
 ## Edge Cases
 
 - Duplicate Content-Length headers with different values
-- Content-Length with leading zeros, spaces, or signs
-- Negative or extremely large values
+- Content-Length with leading zeros or spaces
+- Signed, hexadecimal, decimal, and scientific notation
+- Unusual chunk sizes, chunk extensions, and trailers
+
+No payload declares more bytes than it sends. Any server that uses Content-Length would wait for the missing bytes, vulnerable or not.
 
 ## Run
 

@@ -5,8 +5,13 @@
 //! - TLS and non-TLS request handling
 //! - Timeout behavior
 //! - Error handling for connection failures
+//! - send_request_capped parity, truncation and stall handling
 
-use smugglex::http::{ExpectContinueParams, expect_continue_sequence, send_request};
+use smugglex::error::SmugglexError;
+use smugglex::http::{
+    CappedResponse, DEFAULT_BODY_CAP, ExpectContinueParams, expect_continue_sequence, send_request,
+    send_request_bytes, send_request_capped,
+};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -301,4 +306,232 @@ async fn test_expect_continue_sequence_handles_interim_and_queued_responses() {
     assert_eq!(result.post_body_responses.len(), 2);
     assert!(result.post_body_responses[0].contains("200 OK"));
     assert!(result.post_body_responses[1].contains("404 Not Found"));
+}
+
+const GET: &str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+/// Answer every connection with `response`, then close it or, when `hold_open`,
+/// wait for the client to close first.
+async fn raw_server(response: Vec<u8>, hold_open: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let response = response.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                // Writing fails when the client stops at its cap; that is the point.
+                if socket.write_all(&response).await.is_ok() && hold_open {
+                    let _ = socket.read(&mut buf).await;
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn capped(port: u16, cap: usize) -> Result<CappedResponse, SmugglexError> {
+    send_request_capped("127.0.0.1", port, GET.as_bytes(), 5, false, false, cap).await
+}
+
+/// `body` in chunks of `chunk_size` bytes, with the terminating chunk.
+fn chunked(body: &str, chunk_size: usize) -> String {
+    let mut encoded = String::new();
+    for chunk in body.as_bytes().chunks(chunk_size) {
+        encoded += &format!("{:x}\r\n", chunk.len());
+        encoded += std::str::from_utf8(chunk).unwrap();
+        encoded += "\r\n";
+    }
+    encoded + "0\r\n\r\n"
+}
+
+#[tokio::test]
+async fn test_capped_matches_full_read_under_the_cap() {
+    let body = "x".repeat(20_000);
+    let latin1 = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ncaf\xe9".to_vec();
+    let get = GET.to_string();
+    let head = GET.replace("GET", "HEAD");
+    let cases: Vec<(&str, &str, Vec<u8>, usize)> = vec![
+        (
+            "content-length",
+            &get,
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n{body}").into_bytes(),
+            20_000,
+        ),
+        (
+            "chunked",
+            &get,
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+                chunked(&body, 3000)
+            )
+            .into_bytes(),
+            20_000,
+        ),
+        (
+            "read to close",
+            &get,
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").into_bytes(),
+            20_000,
+        ),
+        (
+            "204",
+            &get,
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 12\r\n\r\n".to_vec(),
+            0,
+        ),
+        (
+            "HEAD",
+            &head,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n".to_vec(),
+            0,
+        ),
+        (
+            "100 Continue first",
+            &get,
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_vec(),
+            2,
+        ),
+        // Invalid UTF-8 becomes a 3-byte replacement character, as it always has.
+        ("not UTF-8", &get, latin1, 6),
+        ("closed without an answer", &get, Vec::new(), 0),
+    ];
+
+    for (name, request, response, body_length) in cases {
+        // Holding the connection open proves the end was found from the framing.
+        let hold_open = !matches!(name, "read to close" | "closed without an answer");
+        let port = raw_server(response, hold_open).await;
+        let request = request.as_bytes();
+        let (full, _) = send_request_bytes("127.0.0.1", port, request, 5, false, false)
+            .await
+            .unwrap();
+        let capped = send_request_capped(
+            "127.0.0.1",
+            port,
+            request,
+            5,
+            false,
+            false,
+            DEFAULT_BODY_CAP,
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped.response, full, "{name}");
+        assert_eq!(capped.body_length, body_length, "{name}");
+        assert!(!capped.truncated, "{name}");
+        assert!(capped.body_length_exact, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn test_capped_truncates_every_framing() {
+    let cap = DEFAULT_BODY_CAP;
+    let body = "x".repeat(200_000);
+    let cases = [
+        ("Content-Length: 200000", body.clone(), 200_000, true),
+        (
+            "Transfer-Encoding: chunked",
+            chunked(&body, 3000),
+            cap,
+            false,
+        ),
+        // A single chunk larger than the cap must not be waited for.
+        (
+            "Transfer-Encoding: chunked",
+            chunked(&body, 200_000),
+            cap,
+            false,
+        ),
+        ("Connection: close", body.clone(), cap, false),
+    ];
+    for (header, wire_body, body_length, exact) in cases {
+        let head = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\n");
+        let port = raw_server(format!("{head}{wire_body}").into_bytes(), false).await;
+        let result = capped(port, cap).await.unwrap();
+        assert!(result.truncated, "{header}");
+        assert_eq!(result.body_length, body_length, "{header}");
+        assert_eq!(result.body_length_exact, exact, "{header}");
+        assert!(result.response.starts_with(&head), "{header}");
+        let kept = &result.response[head.len()..];
+        assert!(wire_body.starts_with(kept), "{header}");
+        assert_eq!(kept.matches('x').count(), cap, "{header}");
+    }
+}
+
+#[tokio::test]
+async fn test_capped_keeps_a_body_of_exactly_the_cap() {
+    for (length, truncated) in [(4096, false), (4097, true)] {
+        let body = "x".repeat(length);
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
+        let port = raw_server(response.into_bytes(), true).await;
+        let result = capped(port, 4096).await.unwrap();
+        assert_eq!(result.truncated, truncated);
+        assert_eq!(result.body_length, length);
+        assert!(result.body_length_exact);
+    }
+}
+
+#[tokio::test]
+async fn test_capped_returns_promptly_when_body_stalls_after_the_cap() {
+    let body = "x".repeat(DEFAULT_BODY_CAP);
+    for (header, wire_body) in [
+        ("Content-Length: 200000", body.clone()),
+        ("Transfer-Encoding: chunked", format!("30d40\r\n{body}")),
+        ("Connection: close", body.clone()),
+    ] {
+        let response = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\n{wire_body}");
+        let port = raw_server(response.into_bytes(), true).await;
+        let result = capped(port, DEFAULT_BODY_CAP).await.unwrap();
+        assert!(result.truncated, "{header}");
+        assert!(
+            result.duration < Duration::from_secs(2),
+            "{header}: waited {:?} for bytes past the cap",
+            result.duration
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_capped_stall_before_the_cap_is_a_timeout() {
+    let body = "x".repeat(DEFAULT_BODY_CAP - 1);
+    for (header, wire_body) in [
+        ("Content-Length: 200000", body.clone()),
+        ("Transfer-Encoding: chunked", format!("30d40\r\n{body}")),
+        ("Connection: close", body.clone()),
+    ] {
+        let response = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\n{wire_body}");
+        let port = raw_server(response.into_bytes(), true).await;
+        let result = send_request_capped(
+            "127.0.0.1",
+            port,
+            GET.as_bytes(),
+            1,
+            false,
+            false,
+            DEFAULT_BODY_CAP,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(SmugglexError::Timeout(_))),
+            "{header}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_capped_rejects_a_response_that_ends_early() {
+    for response in [
+        "HTTP/1.1 200 OK\r\nContent-Le",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc",
+        "HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\nabc",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc",
+    ] {
+        let port = raw_server(response.as_bytes().to_vec(), false).await;
+        let result = capped(port, DEFAULT_BODY_CAP).await;
+        assert!(
+            matches!(result, Err(SmugglexError::HttpRequest(_))),
+            "{response:?}: {result:?}"
+        );
+    }
 }

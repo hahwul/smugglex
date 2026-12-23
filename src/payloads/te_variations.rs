@@ -1,3 +1,40 @@
+use super::PayloadTier;
+
+/// The default technique set: one representative per distinct parser behavior.
+/// The remaining variations of the full corpus mostly differ in which byte of
+/// the same class they use. Every entry must also be part of the full corpus.
+const CORE_TE_HEADERS: &[&[u8]] = &[
+    b"Transfer-Encoding: chunked",
+    b" Transfer-Encoding: chunked",
+    b"Transfer-Encoding : chunked",
+    b"Transfer-Encoding\t: chunked",
+    b"Transfer-Encoding:\tchunked",
+    b"Transfer-Encoding:\n chunked",
+    b"Transfer-Encoding:\r\n chunked",
+    b"Foo: bar\r\n Transfer-Encoding: chunked",
+    b"Transfer-Encoding:\x0Bchunked",
+    b"Transfer-Encoding\x00: chunked",
+    b"Transfer-Encoding: \"chunked\"",
+    b"Transfer-Encoding: chunked, identity",
+    b"Transfer-Encoding: identity, chunked",
+    b"Transfer_Encoding: chunked",
+    b"Transfer-Encoding: x chunked",
+    b"Foo: bar\nTransfer-Encoding: chunked",
+    b"Foo: bar\rTransfer-Encoding: chunked",
+    b"Transfer-Encoding\xA0: chunked",
+    b"Transfer-Encoding: \xFFchunked",
+    b"Transfer-Encoding: CHUNKED",
+    b"Transfer-Encoding: chunk",
+];
+
+/// Transfer-Encoding header variations for the selected payload tier.
+pub fn get_te_header_variations_for(tier: PayloadTier) -> Vec<Vec<u8>> {
+    match tier {
+        PayloadTier::Core => CORE_TE_HEADERS.iter().map(|h| h.to_vec()).collect(),
+        PayloadTier::Full => get_te_header_variations(),
+    }
+}
+
 /// Generate Transfer-Encoding header variations for CL.TE and TE.CL attacks
 /// Based on PortSwigger's http-request-smuggler patterns.
 ///
@@ -174,8 +211,26 @@ pub fn get_te_header_variations() -> Vec<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::get_te_header_variations;
+    use super::{PayloadTier, get_te_header_variations, get_te_header_variations_for};
     use std::collections::HashSet;
+
+    #[test]
+    fn core_techniques_are_a_unique_subset_of_the_full_corpus() {
+        let full: HashSet<Vec<u8>> = get_te_header_variations().into_iter().collect();
+        let core = get_te_header_variations_for(PayloadTier::Core);
+        for technique in &core {
+            assert!(
+                full.contains(technique),
+                "core technique {:?} is missing from the full corpus",
+                String::from_utf8_lossy(technique)
+            );
+        }
+        let unique: HashSet<&Vec<u8>> = core.iter().collect();
+        assert_eq!(unique.len(), core.len());
+        assert!(core.len() < full.len());
+        // The scanner builds the second-request plant from the plain technique.
+        assert_eq!(core[0], b"Transfer-Encoding: chunked");
+    }
 
     #[test]
     fn variations_have_no_byte_identical_duplicates() {

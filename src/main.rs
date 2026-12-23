@@ -23,19 +23,122 @@ use smugglex::output::{
 };
 use smugglex::parser::{ParserDiscrepancyParams, run_parser_discrepancy_check_with_authority};
 use smugglex::payloads::{
-    get_cl_edge_case_payloads, get_cl_te_payloads, get_h2_payloads, get_h2c_payloads,
-    get_te_cl_payloads, get_te_te_payloads,
+    PayloadTier, ProbeDirection, get_cl_edge_case_payloads, get_cl_te_payloads_for,
+    get_h2_payloads, get_h2c_payloads, get_te_cl_payloads_for, get_te_te_payloads_for,
 };
 use smugglex::raw_request::{
     merge_headers, parse_raw_request, validate_host_header_value, validate_http_method,
 };
-use smugglex::scanner::{CheckParams, run_checks_for_type};
+use smugglex::scanner::{
+    CheckParams, is_truncated_request, leaves_chunked_residue, run_checks_for_type, strands_bytes,
+};
 use smugglex::utils::{LogLevel, fetch_cookies_with_authority, is_machine, log, set_machine};
 
 /// Convert a `Vec<String>` payload family into the byte-oriented representation
 /// (`Vec<Vec<u8>>`) the scanner consumes.
 fn strings_to_bytes(payloads: Vec<String>) -> Vec<Vec<u8>> {
     payloads.into_iter().map(String::into_bytes).collect()
+}
+
+/// Generator of one check's payloads: `(tier, path, host, method, headers, cookies)`.
+type PayloadFn = fn(PayloadTier, &str, &str, &str, &[String], &[String]) -> Vec<Vec<u8>>;
+
+/// Diagnostic suffix for probes withheld because the target's desync direction is
+/// already confirmed and they would strand bytes on its back-end connection.
+fn skip_reason(confirmed: ProbeDirection) -> &'static str {
+    match confirmed {
+        ProbeDirection::ClTe => "cl_te_confirmed",
+        ProbeDirection::TeCl => "te_cl_confirmed",
+    }
+}
+
+/// Move `cl-te` to the front, keeping the order of everything else.
+///
+/// The TE.CL-direction probes (`te-cl`, the second pass of `te-te`, parts of
+/// `cl-edge`, `h2` and `h2c`) strand a byte on the back-end connection of a CL.TE
+/// target, where it corrupts another client's request. Whether the target is one
+/// has to be known before any of them is sent, whatever order was suggested.
+fn run_cl_te_first<T>(checks: &mut [(&str, T)]) {
+    checks.sort_by_key(|(name, _)| *name != "cl-te");
+}
+
+/// Apply `--fuzz`, `--max-payloads` and the safety filter for an already confirmed
+/// desync direction to a check's payloads. Returns the payloads to send and how many the filter withheld.
+fn prepare_payloads(
+    seeds: Vec<Vec<u8>>,
+    fuzz_seed: Option<u64>,
+    max_payloads: Option<usize>,
+    confirmed: Option<ProbeDirection>,
+) -> (Vec<Vec<u8>>, usize) {
+    let mut payloads = seeds;
+    let mut withheld = 0;
+    if let Some(direction) = confirmed {
+        let before = payloads.len();
+        payloads.retain(|payload| !strands_bytes(payload, direction));
+        withheld = before - payloads.len();
+    }
+
+    if let Some(seed) = fuzz_seed {
+        payloads = mutate_payloads(payloads, seed);
+        // Mutated line endings can leave the header block open, and a mutated
+        // Content-Length can exceed the body. Either stalls healthy servers too.
+        payloads.retain(|payload| !is_truncated_request(payload));
+        if let Some(direction) = confirmed {
+            payloads.retain(|payload| !strands_bytes(payload, direction));
+        }
+        // Mutation appends its results after all seeds, so restore the order the
+        // seeds came in: CL.TE direction first, TE.CL direction last.
+        payloads.sort_by_key(|payload| leaves_chunked_residue(payload));
+    }
+
+    if let Some(max) = max_payloads {
+        payloads.truncate(max);
+    }
+    (payloads, withheld)
+}
+
+/// Extend `seeds` with mutated variants.
+///
+/// The mutation engine is UTF-8/string based, so it can only mutate seeds that
+/// are valid UTF-8. Seeds carrying non-UTF-8 obfuscation bytes (NEL/NBSP/
+/// soft-hyphen/…) are passed through VERBATIM rather than lossily round-tripped —
+/// otherwise --fuzz would replace those exact bytes with U+FFFD and silently
+/// un-test the very vectors the byte pipeline exists to send.
+fn mutate_payloads(seeds: Vec<Vec<u8>>, seed: u64) -> Vec<Vec<u8>> {
+    let mut mutator = Mutator::new(MutatorConfig {
+        seed,
+        mutations_per_payload: 5,
+    });
+    let mut mutable: Vec<String> = Vec::new();
+    let mut passthrough: Vec<Vec<u8>> = Vec::new();
+    for payload in seeds {
+        match String::from_utf8(payload) {
+            Ok(text) => mutable.push(text),
+            Err(error) => passthrough.push(error.into_bytes()),
+        }
+    }
+    let mut payloads = strings_to_bytes(mutator.mutate_payloads(&mutable));
+    payloads.extend(passthrough);
+    payloads
+}
+
+/// Result of a check that was not run, so that it is never missing from the
+/// report without an explanation.
+fn skipped_check(check_name: &str, reason: &str) -> CheckResult {
+    CheckResult {
+        check_type: check_name.to_string(),
+        vulnerable: false,
+        payload_index: None,
+        normal_status: "SKIPPED".to_string(),
+        attack_status: None,
+        normal_duration_ms: 0,
+        attack_duration_ms: None,
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        payload: None,
+        confidence: None,
+        detection_signals: Vec::new(),
+        diagnostics: vec![format!("skipped:{reason}")],
+    }
 }
 
 #[derive(Debug)]
@@ -691,25 +794,28 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
     // their extended-ASCII TE obfuscations reach the wire verbatim. The h2c/h2/
     // cl-edge families are pure ASCII and return `Vec<String>`; wrap them so the
     // whole dispatch table shares one byte-oriented signature.
-    let all_checks = [
-        (
-            "cl-te",
-            get_cl_te_payloads as fn(&str, &str, &str, &[String], &[String]) -> Vec<Vec<u8>>,
-        ),
-        ("te-cl", get_te_cl_payloads),
-        ("te-te", get_te_te_payloads),
-        ("h2c", |p, h, m, c, k| {
+    // Only the TE families have tiers; h2c, h2 and cl-edge always send everything.
+    let all_checks: [(&str, PayloadFn); 6] = [
+        ("cl-te", get_cl_te_payloads_for),
+        ("te-cl", get_te_cl_payloads_for),
+        ("te-te", get_te_te_payloads_for),
+        ("h2c", |_, p, h, m, c, k| {
             strings_to_bytes(get_h2c_payloads(p, h, m, c, k))
         }),
-        ("h2", |p, h, m, c, k| {
+        ("h2", |_, p, h, m, c, k| {
             strings_to_bytes(get_h2_payloads(p, h, m, c, k))
         }),
-        ("cl-edge", |p, h, m, c, k| {
+        ("cl-edge", |_, p, h, m, c, k| {
             strings_to_bytes(get_cl_edge_case_payloads(p, h, m, c, k))
         }),
     ];
+    let payload_tier = if cli.thorough {
+        PayloadTier::Full
+    } else {
+        PayloadTier::Core
+    };
 
-    let checks_to_run: Vec<_> = if let Some(ref checks_str) = cli.checks {
+    let mut checks_to_run: Vec<_> = if let Some(ref checks_str) = cli.checks {
         let selected_checks: Vec<&str> = checks_str.split(',').map(|s| s.trim()).collect();
         all_checks
             .into_iter()
@@ -726,9 +832,11 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
     } else {
         all_checks.to_vec()
     };
+    run_cl_te_first(&mut checks_to_run);
 
     let mut results = Vec::new();
     let mut found_vulnerability = false;
+    let mut confirmed_direction: Option<ProbeDirection> = None;
     // Track whether any check reached the target so an unreachable host is reported as an error.
     let mut any_check_reachable = false;
 
@@ -785,41 +893,32 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
             break;
         }
 
-        let mut payloads: Vec<Vec<u8>> =
-            payload_fn(path, host_header, &cli.method, &cli.headers, &cookies);
-
-        if cli.fuzz {
-            let config = MutatorConfig {
-                seed: cli.fuzz_seed,
-                mutations_per_payload: 5,
-            };
-            let mut mutator = Mutator::new(config);
-            // The mutation engine is UTF-8/string based, so it can only mutate
-            // seeds that are valid UTF-8. Split them: UTF-8-clean seeds go through
-            // the mutator; seeds carrying non-UTF-8 obfuscation bytes (NEL/NBSP/
-            // soft-hyphen/…) are passed through VERBATIM rather than lossily
-            // round-tripped — otherwise --fuzz would replace those exact bytes
-            // with U+FFFD and silently un-test the very vectors the byte pipeline
-            // exists to send.
-            let mut mutable: Vec<String> = Vec::new();
-            let mut passthrough: Vec<Vec<u8>> = Vec::new();
-            for p in std::mem::take(&mut payloads) {
-                match String::from_utf8(p) {
-                    Ok(s) => mutable.push(s),
-                    Err(e) => passthrough.push(e.into_bytes()),
-                }
+        if confirmed_direction == Some(ProbeDirection::ClTe) && *check_name == "te-cl" {
+            if !is_machine() {
+                log(
+                    LogLevel::Info,
+                    "te-cl skipped: its probes would leave bytes on the back-end connection of a target vulnerable to CL.TE",
+                );
             }
-            payloads = mutator
-                .mutate_payloads(&mutable)
-                .into_iter()
-                .map(String::into_bytes)
-                .collect();
-            payloads.extend(passthrough);
+            results.push(skipped_check(check_name, skip_reason(ProbeDirection::ClTe)));
+            pb.inc(1);
+            continue;
         }
 
-        if let Some(max) = cli.max_payloads {
-            payloads.truncate(max);
-        }
+        let seeds = payload_fn(
+            payload_tier,
+            path,
+            host_header,
+            &cli.method,
+            &cli.headers,
+            &cookies,
+        );
+        let (payloads, withheld) = prepare_payloads(
+            seeds,
+            cli.fuzz.then_some(cli.fuzz_seed),
+            cli.max_payloads,
+            confirmed_direction,
+        );
 
         let params = CheckParams {
             pb: &pb,
@@ -839,11 +938,26 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         };
 
         match run_checks_for_type(params).await {
-            Ok(result) => {
+            Ok(mut result) => {
                 // A returned result means the baseline was measured, so the
                 // target answered at least one request.
                 any_check_reachable = true;
                 found_vulnerability |= result.vulnerable;
+                if let Some(direction) = confirmed_direction
+                    && withheld > 0
+                {
+                    result.diagnostics.push(format!(
+                        "skipped_payloads:{}={withheld}",
+                        skip_reason(direction)
+                    ));
+                }
+                if result.vulnerable {
+                    match *check_name {
+                        "cl-te" => confirmed_direction = Some(ProbeDirection::ClTe),
+                        "te-cl" => confirmed_direction = Some(ProbeDirection::TeCl),
+                        _ => {}
+                    }
+                }
                 results.push(result);
                 pb.inc(1);
             }
@@ -881,6 +995,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                 timeout: cli.timeout,
                 verbose: network_verbose,
                 max_payloads: cli.max_payloads,
+                confirmed_direction,
                 baseline_count: cli.baseline_count,
                 delay: cli.delay,
                 current_check,
@@ -1427,6 +1542,83 @@ async fn run_exploits(params: &ExploitParams<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn te_te_payloads() -> Vec<Vec<u8>> {
+        get_te_te_payloads_for(PayloadTier::Full, "/", "h.test", "POST", &[], &[])
+    }
+
+    #[test]
+    fn cl_te_runs_first_whatever_the_suggested_order() {
+        let mut checks = [("te-te", ()), ("te-cl", ()), ("cl-te", ()), ("h2", ())];
+        run_cl_te_first(&mut checks);
+        assert_eq!(
+            checks.map(|(name, ())| name),
+            ["cl-te", "te-te", "te-cl", "h2"]
+        );
+    }
+
+    #[test]
+    fn fuzzing_keeps_the_cl_te_pass_ahead_of_the_te_cl_pass() {
+        let (payloads, withheld) = prepare_payloads(te_te_payloads(), Some(42), None, None);
+        assert_eq!(withheld, 0);
+        assert!(
+            payloads.len() > te_te_payloads().len(),
+            "mutants were added"
+        );
+        assert!(payloads.is_sorted_by_key(|payload| leaves_chunked_residue(payload)));
+        assert!(
+            payloads
+                .iter()
+                .any(|payload| leaves_chunked_residue(payload))
+        );
+        assert!(!payloads.iter().any(|payload| is_truncated_request(payload)));
+    }
+
+    #[test]
+    fn residue_probes_are_withheld_with_and_without_fuzzing() {
+        let seeds = te_te_payloads();
+        for fuzz_seed in [None, Some(42)] {
+            let (payloads, withheld) =
+                prepare_payloads(seeds.clone(), fuzz_seed, None, Some(ProbeDirection::ClTe));
+            assert_eq!(withheld, seeds.len() / 2);
+            assert!(!payloads.is_empty());
+            assert!(
+                !payloads
+                    .iter()
+                    .any(|payload| leaves_chunked_residue(payload))
+            );
+        }
+    }
+
+    #[test]
+    fn confirmed_te_cl_withholds_long_chunked_bodies() {
+        let te_cl = Some(ProbeDirection::TeCl);
+        let long_body = |payload: &[u8]| payload.ends_with(b"1\r\nA\r\n0\r\n\r\n");
+        let families = [
+            get_h2c_payloads("/", "h.test", "POST", &[], &[]),
+            get_h2_payloads("/", "h.test", "POST", &[], &[]),
+            get_cl_edge_case_payloads("/", "h.test", "POST", &[], &[]),
+        ];
+        let seeds: Vec<Vec<u8>> = families.into_iter().flat_map(strings_to_bytes).collect();
+        let (payloads, withheld) = prepare_payloads(seeds, None, None, te_cl);
+        assert!(withheld > 0);
+        assert!(!payloads.is_empty());
+        for payload in payloads.iter().filter(|payload| long_body(payload)) {
+            let text = String::from_utf8_lossy(payload);
+            assert!(!text.contains("Transfer-Encoding"), "{text:?}");
+        }
+
+        // Neither pass of te-te leaves anything behind on such a target.
+        let (payloads, withheld) = prepare_payloads(te_te_payloads(), None, None, te_cl);
+        assert_eq!((payloads, withheld), (te_te_payloads(), 0));
+    }
+
+    #[test]
+    fn max_payloads_applies_after_filtering() {
+        let (payloads, _) =
+            prepare_payloads(te_te_payloads(), None, Some(3), Some(ProbeDirection::ClTe));
+        assert_eq!(payloads, te_te_payloads()[..3]);
+    }
 
     #[test]
     fn interpret_line_escapes_expands_crlf_before_lf() {

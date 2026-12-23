@@ -168,7 +168,7 @@ fn test_cl_te_payloads_generation() {
     // Check that all payloads contain required components
     for (i, payload) in payloads.iter().enumerate() {
         assert!(
-            payload.contains("Content-Length: 6"),
+            payload.contains("Content-Length: 4"),
             "Payload {} missing Content-Length",
             i
         );
@@ -196,7 +196,7 @@ fn test_te_cl_payloads_generation() {
     );
 
     for (i, payload) in payloads.iter().enumerate() {
-        assert!(payload.contains("Content-Length: 4"));
+        assert!(payload.contains("Content-Length: 6"));
         // Use helper function to check for Transfer-Encoding header patterns
         assert!(
             contains_te_header_pattern(payload),
@@ -279,11 +279,11 @@ fn test_cl_te_payload_structure() {
     assert!(payload.starts_with("POST / HTTP/1.1\r\n"));
     assert!(payload.contains("Host: example.com\r\n"));
     assert!(payload.contains("Connection: keep-alive\r\n"));
-    assert!(payload.contains("Content-Length: 6"));
+    assert!(payload.contains("Content-Length: 4"));
     assert!(payload.contains("Transfer-Encoding: chunked"));
 
-    // Check for chunked encoding format
-    assert!(payload.contains("0\r\n"));
+    // Valid first chunk, then a chunk size no parser accepts
+    assert!(payload.ends_with("\r\n\r\n1\r\nZ\r\nQ\r\n\r\n"));
 }
 
 #[test]
@@ -293,13 +293,11 @@ fn test_te_cl_payload_structure() {
 
     assert!(payload.starts_with("GET /api/test HTTP/1.1\r\n"));
     assert!(payload.contains("Host: target.com"));
-    assert!(payload.contains("Content-Length: 4"));
+    assert!(payload.contains("Content-Length: 6"));
     assert!(payload.contains("Transfer-Encoding: chunked"));
 
-    // Check for chunked encoding format
-    assert!(payload.contains("1\r\n"));
-    assert!(payload.contains("A\r\n"));
-    assert!(payload.contains("0\r\n"));
+    // Complete chunked message plus the byte the back-end waits for
+    assert!(payload.ends_with("\r\n\r\n0\r\n\r\nX"));
 }
 
 #[test]
@@ -534,34 +532,89 @@ fn test_payload_http_compliance() {
     }
 }
 
+/// The two directions differ only in Content-Length and body. Swapping them
+/// mislabels every finding and sends the byte-stranding probe first.
 #[test]
-fn test_chunked_encoding_format() {
-    let payloads = get_te_cl_payloads("/", "test.com", "GET", &[], &[]);
+fn test_probe_bytes_per_direction() {
+    let head = "POST /p HTTP/1.1\r\nHost: test.com\r\nConnection: keep-alive\r\n\
+                X-A: 1\r\nCookie: s=2\r\n";
+    let headers = ["X-A: 1".to_string()];
+    let cookies = ["s=2".to_string()];
 
-    for payload in &payloads {
-        // Should contain chunk size "1" followed by chunk data "A"
-        assert!(payload.contains("1\r\n"));
-        assert!(payload.contains("A\r\n"));
-        // Should end with zero chunk
-        assert!(payload.contains("0\r\n"));
-    }
+    let cl_te =
+        smugglex::payloads::get_cl_te_payloads("/p", "test.com", "POST", &headers, &cookies);
+    assert_eq!(
+        cl_te[0],
+        format!("{head}Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nZ\r\nQ\r\n\r\n")
+            .into_bytes()
+    );
+    let te_cl =
+        smugglex::payloads::get_te_cl_payloads("/p", "test.com", "POST", &headers, &cookies);
+    assert_eq!(
+        te_cl[0],
+        format!("{head}Content-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nX")
+            .into_bytes()
+    );
+
+    assert!(
+        cl_te
+            .iter()
+            .all(|p| p.ends_with(b"\r\n\r\n1\r\nZ\r\nQ\r\n\r\n"))
+    );
+    assert!(te_cl.iter().all(|p| p.ends_with(b"\r\n\r\n0\r\n\r\nX")));
 }
 
 #[test]
 fn test_content_length_values() {
     let cl_te_payloads = get_cl_te_payloads("/", "test.com", "POST", &[], &[]);
     for payload in &cl_te_payloads {
-        assert!(payload.contains("Content-Length: 6"));
+        assert!(payload.contains("Content-Length: 4\r\n"));
     }
 
     let te_cl_payloads = get_te_cl_payloads("/", "test.com", "POST", &[], &[]);
     for payload in &te_cl_payloads {
-        assert!(payload.contains("Content-Length: 4"));
+        assert!(payload.contains("Content-Length: 6\r\n"));
     }
 
+    // TE.TE covers both directions, CL.TE first.
     let te_te_payloads = get_te_te_payloads("/", "test.com", "POST", &[], &[]);
-    for payload in &te_te_payloads {
-        assert!(payload.contains("Content-Length: 4"));
+    let (cl_te_pass, te_cl_pass) = te_te_payloads.split_at(te_te_payloads.len() / 2);
+    assert!(
+        cl_te_pass
+            .iter()
+            .all(|p| p.contains("Content-Length: 4\r\n"))
+    );
+    assert!(
+        te_cl_pass
+            .iter()
+            .all(|p| p.contains("Content-Length: 6\r\n"))
+    );
+}
+
+/// The core tier must stay a subset of `--thorough`: a default scan may not send
+/// anything the full corpus does not.
+#[test]
+fn test_core_tier_is_a_subset_of_the_full_corpus() {
+    use smugglex::payloads::{
+        PayloadTier, get_cl_te_payloads_for, get_te_cl_payloads_for, get_te_te_payloads_for,
+    };
+    use std::collections::HashSet;
+
+    for (name, generate, core_len) in [
+        (
+            "cl-te",
+            get_cl_te_payloads_for as fn(_, _, _, _, _, _) -> _,
+            21,
+        ),
+        ("te-cl", get_te_cl_payloads_for, 21),
+        ("te-te", get_te_te_payloads_for, 8),
+    ] {
+        let core: Vec<Vec<u8>> = generate(PayloadTier::Core, "/", "h.test", "POST", &[], &[]);
+        let full: HashSet<Vec<u8>> = generate(PayloadTier::Full, "/", "h.test", "POST", &[], &[])
+            .into_iter()
+            .collect();
+        assert_eq!(core.len(), core_len, "{name}");
+        assert!(core.iter().all(|p| full.contains(p)), "{name}");
     }
 }
 
@@ -1558,6 +1611,71 @@ fn test_cl_edge_case_payloads_count() {
         "Expected at least 30 CL edge case payloads, got {}",
         payloads.len()
     );
+}
+
+/// A declared length beyond the sent body stalls every server that frames by
+/// Content-Length, so such a payload reports healthy single servers.
+#[test]
+fn test_cl_edge_case_never_overdeclares_the_body() {
+    for payload in get_cl_edge_case_payloads("/", "example.com", "POST", &[], &[]) {
+        assert!(
+            !smugglex::scanner::is_truncated_request(payload.as_bytes()),
+            "declares more than it sends: {payload:?}"
+        );
+    }
+    for truncated in [
+        b"POST / HTTP/1.1\r\nContent-Length: 100\r\n\r\n0\r\n\r\n".as_slice(),
+        // The first of two conflicting lengths is the one that is too large.
+        b"POST / HTTP/1.1\r\nContent-Length: 9\r\nContent-Length: 0\r\n\r\nsmuggled",
+        b"POST / HTTP/1.1\nContent-Length: 0\n\n",
+        b"POST / HTTP/1.1\rContent-Length: 0\r\r",
+    ] {
+        assert!(smugglex::scanner::is_truncated_request(truncated));
+    }
+}
+
+/// No request is sent twice by a default or `--thorough` scan.
+#[test]
+fn test_cl_edge_case_does_not_repeat_other_checks() {
+    use std::collections::HashSet;
+
+    let args = ("/", "example.com", "POST");
+    let mut others: HashSet<Vec<u8>> = HashSet::new();
+    others.extend(smugglex::payloads::get_cl_te_payloads(
+        args.0,
+        args.1,
+        args.2,
+        &[],
+        &[],
+    ));
+    others.extend(smugglex::payloads::get_te_cl_payloads(
+        args.0,
+        args.1,
+        args.2,
+        &[],
+        &[],
+    ));
+    others.extend(smugglex::payloads::get_te_te_payloads(
+        args.0,
+        args.1,
+        args.2,
+        &[],
+        &[],
+    ));
+    for payload in get_h2c_payloads(args.0, args.1, args.2, &[], &[])
+        .into_iter()
+        .chain(get_h2_payloads(args.0, args.1, args.2, &[], &[]))
+    {
+        others.insert(payload.into_bytes());
+    }
+    let mut seen = HashSet::new();
+    for payload in get_cl_edge_case_payloads(args.0, args.1, args.2, &[], &[]) {
+        assert!(!others.contains(payload.as_bytes()), "{payload:?}");
+        assert!(
+            seen.insert(payload.clone()),
+            "repeated in cl-edge: {payload:?}"
+        );
+    }
 }
 
 #[test]

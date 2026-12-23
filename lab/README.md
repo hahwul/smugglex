@@ -1,24 +1,58 @@
 # Lab — end-to-end validation harness
 
-A [Crystal](https://crystal-lang.org) harness that runs the **actual**
-`smugglex` binary against a set of local mock backends and asserts that each
-scenario produces the expected verdict and detection signals. Complements
-`cargo test`, which exercises the library in isolation, by verifying the full
-CLI → output pipeline against a sweep of true-positive and false-positive
-scenarios.
+Two [Crystal](https://crystal-lang.org) programs that run the **actual**
+`smugglex` binary against local mock targets. They complement `cargo test`,
+which exercises the library in isolation, by verifying the full CLI → output
+pipeline.
+
+| Program | Question it answers | Targets |
+|---------|---------------------|---------|
+| [`validate.cr`](validate.cr) | Does the `cl-te` check reach the right verdict **through the intended signal**? | 20 scripted backends, one per detection pathway |
+| [`bench.cr`](bench.cr) | Does a **default scan** report the right check type, and **how many requests** does it cost? | 13 servers, including real two-tier chains and TLS HTTP/2 |
+
+[`support.cr`](support.cr) holds what both share. For a chain to scan by hand,
+see [`desync/`](desync/README.md).
 
 ## Usage
 
 ```sh
-just lab               # builds release binary + runs validate.cr
-# or directly:
-cargo build --release
-crystal run lab/validate.cr
+just lab               # builds the release binary + runs validate.cr
+just lab-bench         # builds the release binary + runs bench.cr
+
+# only some scenarios / targets
+just lab FP_clean TP_clte_status
+just lab-bench plain clte
+
+# another build (relative paths start at the current directory)
+SMUGGLEX=/path/to/smugglex crystal run lab/validate.cr
+SMUGGLEX=/path/to/smugglex crystal run lab/bench.cr
 ```
 
-Exits 0 if every scenario matches its expected outcome, non-zero otherwise.
+Everything runs in parallel on ephemeral `127.0.0.1` ports, about a minute per
+program. The `openssl` command must be available for `bench.cr`: it creates a
+throwaway certificate for the HTTP/2 targets, which is deleted once loaded.
 
-## What it validates
+| Exit status | Meaning |
+|---|---|
+| 0 | Everything as expected (known gaps included) |
+| 1 | At least one `FAIL`: smugglex behaved differently than expected |
+| 2 | At least one `ERROR`, or the program could not start |
+
+### ERROR is not FAIL
+
+An unreachable target yields no findings, exactly like a clean one. So a scan
+counts only if it really took place, and is reported as `ERROR` when
+
+- smugglex reports a batch- or target-level `error`, or a `check_failed`
+  diagnostic, or leaves out a check that was asked for;
+- there is no usable JSON, or the exit code contradicts the report;
+- the target never saw a connection;
+- the scan is still running at its hard cap (90 s);
+- local connections failed meanwhile. smugglex drops a probe it cannot connect,
+  so a machine that runs out of local TCP ports looks like a clean target. Check
+  `netstat -an -p tcp | grep -c TIME_WAIT`, wait, and run again.
+
+# validate.cr
 
 Each scenario is a small socket-level "backend" that produces a deterministic
 response pattern. The harness runs `smugglex --quiet --format json --checks
@@ -40,29 +74,43 @@ cl-te --timeout 6 http://127.0.0.1:<port>/` against each and compares:
 | `FP_slow_post_uniform` | All POSTs ~1.4 s, GETs fast | Method-matched POST baseline lifting the threshold |
 | `FP_uniform_504` | Everything returns 504 | Baseline-majority-timeout suppression of status signal |
 | `FP_noisy_baseline` | One slow (1.5 s) baseline GET, borderline 1.2 s POSTs | Noise-aware threshold (`max + buffer`) |
-| `FP_heavy_post` | POSTs with body slow, CL:0 POSTs and GETs fast | Differential control comparison + consecutive-FP early termination |
+| `FP_heavy_post` | POSTs with body slow, CL:0 POSTs and GETs fast | Raising the threshold to what an ordinary body costs on this route |
 | `FP_waf_blocks_te` | WAF returns 403 on TE shapes, 200 otherwise | Verifies the scanner does not over-interpret WAF-shaped status/body differences as smuggling |
 | `FP_natural_body_jitter` | Every response body varies ±4% (480–520 B) within similarity threshold | Body/follow-up divergence heuristics do not over-trigger on natural backend variability |
 | `FP_intermittent_504` | ~5% of post-baseline requests return 504 (realistic flake rate) | Strict-majority confirmation + all-retries-for-status-only suppress sparse intermittent failures. Pathologically high flake rates (≥20%) remain a known limitation. |
 | `FP_followup_503_overload` | Healthy during baseline, then every request (incl. follow-ups) returns 503 | The second-request probe ignores 5xx follow-up responses (overload/flake), so an overloaded upstream does not look like desync |
 | `FP_te_request_405` | Any request with a body (TE or non-zero CL) gets 405; plain GETs stay 200 | The attack response differing in status is not itself desync — the second-request probe only inspects *follow-up* responses, which stay clean |
+| `FP_te_header_504` | Any request with a `Transfer-Encoding` header gets 504, well-framed ones too | Reacting to the header is not a desync: a control request that keeps the header gets the same 504 |
+| `FP_te_header_slow` | Any request with a `Transfer-Encoding` header takes 2 s, well-framed ones too | Same, for the timing signal |
+| `FP_late_chunk_error` | Every request with a body is slow; broken chunk data gets an error page after the same delay | A different page is input validation, not a desync, when the timing does not differ from the control |
 | `FP_transient_404` | A single, one-off 404 on the first follow-up GET that does not recur | The second-request probe requires divergence to reproduce across two independent plant+probe sequences, rejecting non-recurring transients |
 
 ### True positives (must flag)
 
 | Name | Backend behavior | Signal exercised |
 |------|-----------------|---|
-| `TP_clte_status` | TE-carrying requests get 504 | `status_504` |
-| `TP_clte_timing` | TE-carrying requests are slow, all other shapes fast | `timing_anomaly` |
-| `TP_followup_desync` | Attack + control both slow with identical small body, but post-attack GETs return a divergent body | `followup_divergence` *(only path keeping the finding alive)* |
-| `TP_body_divergence` | TE attack body diverges from control body despite similar timing | `body_divergence_vs_control` |
-| `TP_second_request_status` | TE attack itself returns a clean fast 200; the *next* request is poisoned and returns 405 | `second_request_desync` |
-| `TP_second_request_body` | TE attack returns a clean 200; the poisoned follow-up keeps 200 but returns a truncated body | `second_request_desync` |
-| `TP_second_request_persistent` | TE attack poisons the upstream connection persistently; every follow-up diverges (3/3) | `second_request_desync` |
+| `TP_clte_status` | A body that is cut short gets 504 at once | `status_504` |
+| `TP_clte_timing` | A body that is cut short takes 2 s, all other shapes are fast | `timing_anomaly` |
+| `TP_followup_desync` | Every request with a body is slow with the same small error page, but the GET that follows a mis-framed one returns a divergent body | `followup_divergence` *(slow controls must not end the check before the second-request probe)* |
+| `TP_second_request_status` | The attack itself returns a clean fast 200; the *next* request is poisoned and returns 405 | `second_request_desync` |
+| `TP_second_request_body` | The attack returns a clean 200; the poisoned follow-up keeps 200 but returns a truncated body | `second_request_desync` |
+| `TP_second_request_persistent` | The attack poisons the upstream connection for good; every follow-up diverges (3/3) | `second_request_desync` |
 
-The follow-up and body-divergence scenarios are constructed so that *only*
-the named signal can rescue the finding from the standard FP rejection rules
-— this verifies the intended detection pathway in isolation.
+`TP_followup_desync` and the second-request scenarios are constructed so that
+*only* the named signal can reveal the desync, which verifies that detection
+pathway in isolation.
+
+### Vulnerable means mis-framed
+
+True-positive backends never react to the mere presence of a
+`Transfer-Encoding` header. They take the `Content-Length` bytes a front-end
+would forward and decode them as chunked, like the back-end of a CL.TE chain:
+
+| Result | Example | Effect |
+|---|---|---|
+| `Aligned` | `Content-Length: 11`, `1\r\nZ\r\n0\r\n\r\n` | Both hops agree, nothing happens |
+| `Starved` | `Content-Length: 4`, `1\r\nZ\r\nQ\r\n\r\n` | The back-end waits for the rest of the body |
+| `Surplus` | `Content-Length: 6`, `0\r\n\r\nG` | `G` becomes the prefix of the next request |
 
 ### Second-request (stateful) desync
 
@@ -70,9 +118,9 @@ The three `TP_second_request_*` scenarios model the classic "second-request"
 CL.TE signature: the smuggling request itself elicits a perfectly normal, fast
 `200` response (no timing or status anomaly at all), and the desync only
 surfaces on the **following** request that reuses the poisoned proxy↔backend
-connection. These are *stateful* — a TE-carrying request plants a poison flag
-and the next request consumes it — so they faithfully reproduce shared-upstream
-corruption rather than a per-request status/timing pattern.
+connection. These are *stateful* — a mis-framed request leaves the upstream
+connection out of step and the next GET runs into it, while a well-framed
+request restores it. Each scenario has its own state.
 
 Detecting them requires smugglex's unconditional **second-request probe**: when
 the main payload loop finds no direct anomaly, it plants a TE payload and sends
@@ -88,11 +136,13 @@ connection.
 Add a handler method to `validate.cr`:
 
 ```crystal
-def my_scenario(sock : TCPSocket, req : Bytes, n : Int32)
-  # `sock` is the accepted client socket
-  # `req`  is the raw HTTP request bytes (headers up to \r\n\r\n)
-  # `n`    is the per-listener request count (1-indexed)
-  sock.write(http_response(NORMAL_BODY))
+def my_scenario(x : Exchange)
+  # `x.head`     request line and headers
+  # `x.framing`  Aligned / Starved / Surplus, see above
+  # `x.body?`    whether the request announces a body
+  # `x.n`        request count of this scenario (1-indexed)
+  # `x.state`    state that lives as long as the scenario
+  x.respond(NORMAL_BODY)
 end
 ```
 
@@ -102,7 +152,7 @@ positives) the required signal substring(s):
 ```crystal
 Scenario.new(
   "TP_my_scenario",
-  ->my_scenario(TCPSocket, Bytes, Int32),
+  ->my_scenario(Exchange),
   expected_vulnerable: true,
   required_signal_substrings: ["timing_anomaly"],
 )
@@ -115,7 +165,57 @@ Scenario.new(
   enough to validate detection-pipeline behavior; not a substitute for
   testing against real proxy software — for that, see the real socket-level
   desync lab in [`desync/`](desync/README.md).
-- FP scenarios self-bound their runtime via the scanner's consecutive-FP early
-  termination (no `--max-payloads` cap), so a scenario where every TE variation
-  triggers detection + control rejection aborts instead of iterating through
-  the full payload set.
+- Backends that are slow for every request with a body take over a second per
+  payload, so those scenarios set the runtime of the whole run (about 50 s).
+
+# bench.cr
+
+Runs the default check set (`smugglex --json --timeout 3 <url>`) and asserts
+per target which check types must be reported, which must not be, and the
+maximum number of connections. smugglex sends one request per connection, so
+that is the request count. If it ever starts to reuse connections, the bench has
+to count requests instead.
+
+| Target | What it is | Must report | Must not report |
+|---|---|---|---|
+| `plain` | Single server | | anything |
+| `plain_50ms` | Same, 50 ms latency | | anything |
+| `plain_200kb` | Same, 200 KB page | | anything |
+| `cl_only` | Single server that ignores `Transfer-Encoding` | | anything |
+| `waf_ban` | Answers 403 to everything after 60 requests that carry both framing headers | | anything |
+| `waf_tarpit` | Never answers a request that carries both framing headers | | anything |
+| `h2c_101` | Answers 101 to `Upgrade: h2c` | `h2c` *(known gap)* | anything else is shown only |
+| `clte` | CL front-end → TE back-end | `cl-te` | `te-cl` |
+| `tecl` | TE front-end → CL back-end | `te-cl` | `cl-te` |
+| `clte_obf` | CL.TE, but only via `Transfer-Encoding : chunked` | `cl-te` | `te-cl` |
+| `clte_obf_fast` | Same, and the back-end gives up with a fast 400 after 0.5 s | `cl-te` | `te-cl` |
+| `h2_hang` | TLS HTTP/2 downgrade that stalls when the declared body is missing | `h2-downgrade` | |
+| `h2_504` | Same, with a 504 after 2 s | `h2-downgrade` | |
+
+The chains are real: the front-end parses, frames and forwards each request over
+one pooled upstream connection, and answers 504 after 2 s without a response.
+The HTTP/2 targets are scanned with `-k -c h2-downgrade`.
+
+## Reading the table
+
+```
+Target         Conns   Max Unique      Body   Secs  Verdict Detail
+clte             124   160     53    108KiB   40.5  PASS
+    found cl-te (payload 0): status_504, timing_anomaly:125.6x, extreme_timing, direction:CL.TE, aligned_control_fast:3/3, delay_vs_control:2003ms
+    note  te-cl: skipped:cl_te_confirmed
+```
+
+| Column | Meaning |
+|---|---|
+| `Conns` / `Max` | Connections the scan opened, and its budget |
+| `Unique` | Distinct requests among them. The rest are baselines, retries and repeats |
+| `Body` | Response body bytes the target sent, i.e. the traffic a scan causes |
+| `Secs` | Duration of the scan, with all targets running in parallel |
+| `Verdict` | `PASS`, `FAIL`, `ERROR` (see above), or `GAP` |
+
+`GAP` is a target marked `known_gap` that misses its expectations; it is listed
+but does not fail the run. Once it passes, the bench says so: remove the mark.
+Indented lines list every finding, judged or not, and the diagnostics.
+
+The budgets are the `MAX_CONNS_*` constants at the top of `bench.cr`. Lower them
+when the scanner gets cheaper, so that the gain cannot be lost unnoticed.

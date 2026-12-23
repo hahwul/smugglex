@@ -121,7 +121,7 @@ fn test_suggest_checks_nginx_prioritizes_cl_te() {
 }
 
 #[test]
-fn test_suggest_checks_haproxy_prioritizes_te_cl() {
+fn test_suggest_checks_haproxy_runs_te_cl_right_after_cl_te() {
     let fp = FingerprintResult {
         detected_proxy: ProxyType::HAProxy,
         server_header: None,
@@ -129,12 +129,13 @@ fn test_suggest_checks_haproxy_prioritizes_te_cl() {
         powered_by: None,
         raw_headers: HashMap::new(),
     };
+    // The TE.CL probes are only safe once CL.TE has been ruled out.
     let checks = suggest_checks(&fp);
-    assert_eq!(checks[0], "te-cl");
+    assert_eq!(checks[..2], ["cl-te", "te-cl"]);
 }
 
 #[test]
-fn test_suggest_checks_cloudflare_prioritizes_te_te() {
+fn test_suggest_checks_cloudflare_runs_te_te_right_after_cl_te() {
     let fp = FingerprintResult {
         detected_proxy: ProxyType::Cloudflare,
         server_header: None,
@@ -142,8 +143,9 @@ fn test_suggest_checks_cloudflare_prioritizes_te_te() {
         powered_by: None,
         raw_headers: HashMap::new(),
     };
+    // The second TE.TE pass sends TE.CL-direction probes, so CL.TE goes first.
     let checks = suggest_checks(&fp);
-    assert_eq!(checks[0], "te-te");
+    assert_eq!(checks[..2], ["cl-te", "te-te"]);
 }
 
 #[test]

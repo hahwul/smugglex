@@ -1,6 +1,7 @@
 use crate::error::{Result, SmugglexError};
-use crate::http::{send_request, send_request_bytes};
+use crate::http::{CappedResponse, DEFAULT_BODY_CAP, send_request_bytes, send_request_capped};
 use crate::model::{CheckResult, Confidence};
+use crate::payloads::ProbeDirection;
 use crate::utils::{export_payload, parse_status_code};
 use chrono::Utc;
 use colored::*;
@@ -58,6 +59,17 @@ pub const FOLLOWUP_PROBE_COUNT: usize = 3;
 /// that the responses are not smuggling-induced. Recorded as a `diagnostics`
 /// note on the CheckResult.
 pub const CONSECUTIVE_FP_REJECTIONS_LIMIT: usize = 3;
+/// Interleaved control → probe rounds that must all agree before a probe with
+/// an aligned control is reported.
+pub const PAIRED_ROUNDS: usize = 3;
+/// How much slower than the slowest baseline a probe with an aligned control has
+/// to be, and by how much each probe must trail its own control. The paired
+/// rounds rule out jitter, so this can sit well below `MIN_DELAY_MS` and catch
+/// back-ends whose body timeout is under a second.
+pub const PAIRED_DELTA_MS: u128 = 300;
+/// Slow aligned controls after which a check is abandoned: the target stalls on
+/// the header itself, so every further technique would only cost two timeouts.
+pub const HEADER_REACTIVE_LIMIT: usize = 2;
 
 /// Parameters for running vulnerability checks
 pub struct CheckParams<'a> {
@@ -98,7 +110,7 @@ struct VulnerabilityInfo {
     /// Size of the semantic response body in bytes (post-headers and, for
     /// chunked responses, excluding transfer framing).
     /// Used to detect structural divergence between attack and control responses.
-    body_length: usize,
+    body_length: BodyLength,
     /// Fingerprint of response headers that frequently shift on desync
     /// (Content-Type, Server, Content-Length value). Compared between attack
     /// and control as an orthogonal divergence signal alongside body length.
@@ -158,6 +170,62 @@ impl ResponseHeaderFingerprint {
     }
 }
 
+/// Offset of the first occurrence of `needle` in `haystack`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Size of a semantic response body, as far as it is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BodyLength {
+    bytes: usize,
+    /// False when reading stopped at the body cap and the response declared no
+    /// length: the body then has at least `bytes` bytes.
+    exact: bool,
+}
+
+impl BodyLength {
+    const fn exact(bytes: usize) -> Self {
+        Self { bytes, exact: true }
+    }
+
+    fn of(response: &CappedResponse) -> Self {
+        Self {
+            bytes: response.body_length,
+            exact: response.body_length_exact,
+        }
+    }
+}
+
+/// Send a request whose response only matters for its status, headers, timing and
+/// body length. Bodies are read up to [`DEFAULT_BODY_CAP`], so a scan does not
+/// download a large page once per probe.
+///
+/// Every side of a comparison (baseline, probe, control, follow-up) has to go
+/// through here, or the cap itself would show up as a difference. The one request
+/// that must not is a plant (see [`send_plant`]).
+async fn send_probe(
+    host: &str,
+    port: u16,
+    request: &[u8],
+    timeout: u64,
+    verbose: bool,
+    use_tls: bool,
+) -> Result<CappedResponse> {
+    send_request_capped(
+        host,
+        port,
+        request,
+        timeout,
+        verbose,
+        use_tls,
+        DEFAULT_BODY_CAP,
+    )
+    .await
+}
+
 /// Extract the semantic response body length, excluding HTTP chunk framing.
 /// Returns the raw post-header length when the response is malformed or a
 /// chunked body cannot be decoded, preserving useful evidence for truncated
@@ -175,13 +243,21 @@ pub(crate) fn response_body_length(response: &str) -> usize {
         })
     });
     if is_chunked {
-        decode_chunked_body_length(body.as_bytes()).unwrap_or(body.len())
+        parse_chunked_message(body.as_bytes()).map_or(body.len(), |message| message.payload_len)
     } else {
         body.len()
     }
 }
 
-fn decode_chunked_body_length(body: &[u8]) -> Option<usize> {
+/// Extent of the complete chunked message at the start of a body.
+struct ChunkedMessage {
+    /// Offset just past the final CRLF, trailers included.
+    end: usize,
+    /// Decoded payload size, without chunk framing.
+    payload_len: usize,
+}
+
+fn parse_chunked_message(body: &[u8]) -> Option<ChunkedMessage> {
     let mut offset = 0usize;
     let mut total = 0usize;
 
@@ -205,13 +281,15 @@ fn decode_chunked_body_length(body: &[u8]) -> Option<usize> {
         offset = line_end.checked_add(2)?;
 
         if size == 0 {
-            if body[offset..].starts_with(b"\r\n") {
-                return Some(total);
-            }
-            body[offset..]
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")?;
-            return Some(total);
+            let trailer_len = if body[offset..].starts_with(b"\r\n") {
+                2
+            } else {
+                find_bytes(&body[offset..], b"\r\n\r\n")? + 4
+            };
+            return Some(ChunkedMessage {
+                end: offset + trailer_len,
+                payload_len: total,
+            });
         }
 
         let chunk_end = offset.checked_add(size)?;
@@ -236,7 +314,7 @@ struct BaselineMeasurement {
     max_duration: Duration,
     /// Median semantic response body length for the representative status.
     /// Used by follow-up probes to detect post-attack body divergence.
-    body_length: usize,
+    body_length: BodyLength,
     /// One status observation per attempted baseline request. Failed or
     /// malformed responses remain `None` so timeout-status voting uses the
     /// full sample count instead of treating a lone surviving 408/504 as a
@@ -442,18 +520,23 @@ async fn method_matched_baseline_samples(
     );
     let mut futures = Vec::with_capacity(count);
     for _ in 0..count {
-        futures.push(send_request(host, port, &probe, timeout, verbose, use_tls));
+        futures.push(send_probe(
+            host,
+            port,
+            probe.as_bytes(),
+            timeout,
+            verbose,
+            use_tls,
+        ));
     }
     futures::future::join_all(futures)
         .await
         .into_iter()
         .map(|result| {
-            result
-                .ok()
-                .map(|(response, duration)| MethodBaselineSample {
-                    status_code: parse_status_code(response.lines().next().unwrap_or_default()),
-                    duration,
-                })
+            result.ok().map(|answer| MethodBaselineSample {
+                status_code: parse_status_code(answer.response.lines().next().unwrap_or_default()),
+                duration: answer.duration,
+            })
         })
         .collect()
 }
@@ -474,10 +557,10 @@ async fn measure_baseline(
 
     let mut futures = Vec::with_capacity(count);
     for _ in 0..count {
-        futures.push(send_request(
+        futures.push(send_probe(
             params.host,
             params.port,
-            &normal_request,
+            normal_request.as_bytes(),
             params.timeout,
             params.verbose,
             params.use_tls,
@@ -497,20 +580,24 @@ async fn measure_baseline(
 /// error returned, since there is then nothing to measure against. Failed
 /// attempts remain visible in `status_observations` even though they do not
 /// contribute timing samples.
-fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<BaselineMeasurement> {
-    let mut samples: Vec<(String, Duration, Option<u16>, usize)> =
+fn aggregate_baseline(results: Vec<Result<CappedResponse>>) -> Result<BaselineMeasurement> {
+    let mut samples: Vec<(String, Duration, Option<u16>, BodyLength)> =
         Vec::with_capacity(results.len());
     let mut status_observations = Vec::with_capacity(results.len());
     let mut last_error: Option<SmugglexError> = None;
 
     for result in results {
         match result {
-            Ok((response, duration)) => {
-                let status_line = response.lines().next().unwrap_or("");
+            Ok(answer) => {
+                let status_line = answer.response.lines().next().unwrap_or("");
                 let status_code = parse_status_code(status_line);
-                let body_length = response_body_length(&response);
                 status_observations.push(status_code);
-                samples.push((status_line.to_string(), duration, status_code, body_length));
+                samples.push((
+                    status_line.to_string(),
+                    answer.duration,
+                    status_code,
+                    BodyLength::of(&answer),
+                ));
             }
             Err(e) => {
                 status_observations.push(None);
@@ -563,7 +650,7 @@ fn aggregate_baseline(results: Vec<Result<(String, Duration)>>) -> Result<Baseli
         .or_else(|| samples.first())
         .map(|(status, _, _, _)| status.clone())
         .unwrap_or_default();
-    let mut body_lengths: Vec<usize> = if let Some(status_code) = status_code {
+    let mut body_lengths: Vec<BodyLength> = if let Some(status_code) = status_code {
         samples
             .iter()
             .filter(|(_, _, sample_status, _)| *sample_status == Some(status_code))
@@ -599,59 +686,370 @@ struct PayloadCheckParams<'a> {
     baseline_status_codes: &'a [Option<u16>],
 }
 
-async fn check_single_payload(
+/// True for a 408/504 that the baseline does not already produce by itself.
+fn is_new_timeout_status(status_code: Option<u16>, baseline_status_codes: &[Option<u16>]) -> bool {
+    matches!(status_code, Some(408 | 504)) && !baseline_majority_timeout(baseline_status_codes)
+}
+
+/// Send `request` and describe what came back. A response-wait timeout is an
+/// observation; every other transport failure is returned as an error because it
+/// says nothing about how the target frames the request.
+async fn observe_request(
     params: &PayloadCheckParams<'_>,
-) -> Result<Option<VulnerabilityInfo>> {
-    match send_request_bytes(
+    request: &[u8],
+) -> Result<VulnerabilityInfo> {
+    match send_probe(
         params.host,
         params.port,
-        params.attack_request,
+        request,
         params.timeout,
         params.verbose,
         params.use_tls,
     )
     .await
     {
-        Ok((attack_response, attack_duration)) => {
-            let attack_status_line = attack_response.lines().next().unwrap_or("");
-            let attack_millis = attack_duration.as_millis();
-            let status_code = parse_status_code(attack_status_line);
-
-            // Only treat 408/504 as a smuggling signal if the baseline did NOT
-            // produce such codes for the majority of probes.
-            let baseline_timeout_majority = baseline_majority_timeout(params.baseline_status_codes);
-            let is_timeout_error =
-                matches!(status_code, Some(408) | Some(504)) && !baseline_timeout_majority;
-            let is_delayed = has_timing_anomaly(attack_millis, params.timing_threshold);
-
-            if is_timeout_error || is_delayed {
-                Ok(Some(VulnerabilityInfo {
-                    status: attack_status_line.to_string(),
-                    status_code,
-                    duration: attack_duration,
-                    body_length: response_body_length(&attack_response),
-                    header_fingerprint: ResponseHeaderFingerprint::from_response(&attack_response),
-                    is_connection_timeout: false,
-                }))
-            } else {
-                Ok(None)
-            }
+        Ok(answer) => {
+            let status_line = answer.response.lines().next().unwrap_or("");
+            Ok(VulnerabilityInfo {
+                status: status_line.to_string(),
+                status_code: parse_status_code(status_line),
+                duration: answer.duration,
+                body_length: BodyLength::of(&answer),
+                header_fingerprint: ResponseHeaderFingerprint::from_response(&answer.response),
+                is_connection_timeout: false,
+            })
         }
-        Err(e) => {
-            if matches!(e, SmugglexError::Timeout(_)) {
-                Ok(Some(VulnerabilityInfo {
-                    status: "Connection Timeout".to_string(),
-                    status_code: None,
-                    duration: Duration::from_secs(params.timeout),
-                    body_length: 0,
-                    header_fingerprint: ResponseHeaderFingerprint::default(),
-                    is_connection_timeout: true,
-                }))
-            } else {
-                Err(e)
-            }
-        }
+        Err(SmugglexError::Timeout(_)) => Ok(VulnerabilityInfo {
+            status: "Connection Timeout".to_string(),
+            status_code: None,
+            duration: Duration::from_secs(params.timeout),
+            body_length: BodyLength::exact(0),
+            header_fingerprint: ResponseHeaderFingerprint::default(),
+            is_connection_timeout: true,
+        }),
+        Err(e) => Err(e),
     }
+}
+
+async fn check_single_payload(
+    params: &PayloadCheckParams<'_>,
+) -> Result<Option<VulnerabilityInfo>> {
+    let info = observe_request(params, params.attack_request).await?;
+    let suspicious = info.is_connection_timeout
+        || is_new_timeout_status(info.status_code, params.baseline_status_codes)
+        || has_timing_anomaly(info.duration.as_millis(), params.timing_threshold);
+    Ok(suspicious.then_some(info))
+}
+
+/// The closest request to a probe that gives no server a reason to wait.
+pub(crate) struct AlignedControl {
+    /// Framing disagreement the probe tests.
+    pub(crate) direction: ProbeDirection,
+    /// Raw control request.
+    pub(crate) request: Vec<u8>,
+}
+
+/// One Content-Length header field of a request head.
+struct ContentLengthField {
+    /// The declared length, or `None` when it is not a plain decimal number
+    /// (`+6`, `6e0`, `0x06`, …).
+    value: Option<usize>,
+    /// Where the value sits in the head, without surrounding whitespace.
+    span: std::ops::Range<usize>,
+}
+
+fn content_length_fields(head: &[u8]) -> Vec<ContentLengthField> {
+    let mut fields = Vec::new();
+    let mut line_start = 0;
+    for line in head.split_inclusive(|&byte| byte == b'\n') {
+        let start = line_start;
+        line_start += line.len();
+        let is_request_line = start == 0;
+        if is_request_line || !header_line_contains_content_length(&String::from_utf8_lossy(line)) {
+            continue;
+        }
+        let value_start = line
+            .iter()
+            .position(|&byte| byte == b':')
+            .map_or(line.len(), |colon| colon + 1);
+        let raw = &line[value_start..];
+        let trimmed = raw.trim_ascii();
+        let span_start = start + value_start + (raw.len() - raw.trim_ascii_start().len());
+        let value = trimmed
+            .iter()
+            .all(u8::is_ascii_digit)
+            .then(|| std::str::from_utf8(trimmed).ok()?.parse().ok())
+            .flatten();
+        fields.push(ContentLengthField {
+            value,
+            span: span_start..span_start + trimmed.len(),
+        });
+    }
+    fields
+}
+
+/// The length a request head declares. `None` when it has no Content-Length, when
+/// a value is not a plain decimal number, or when duplicates disagree: parsers
+/// read those differently, so no single value aligns both framings.
+fn declared_content_length(fields: &[ContentLengthField]) -> Option<usize> {
+    let declared = fields.first()?.value?;
+    fields
+        .iter()
+        .all(|field| field.value == Some(declared))
+        .then_some(declared)
+}
+
+/// Derive the aligned control of a TE/CL probe: every header byte is kept,
+/// including the obfuscated Transfer-Encoding line(s), and only the
+/// Content-Length number and the body change so that both framings agree.
+///
+/// A target that stalls on this control reacts to the headers (WAF tarpit, slow
+/// handling of TE+CL requests), not to a framing disagreement. A control without
+/// the Transfer-Encoding header cannot tell the two apart.
+///
+/// Returns `None` when both framings already agree, when the body is not chunked,
+/// when the Content-Length has no single decimal value, or when it exceeds the
+/// body: a server that frames by Content-Length alone would wait for the missing
+/// bytes, so the direction of the disagreement is undefined.
+pub(crate) fn build_aligned_control(payload: &[u8]) -> Option<AlignedControl> {
+    let (head, body) = payload.split_at(find_bytes(payload, b"\r\n\r\n")? + 4);
+    let fields = content_length_fields(head);
+    let declared = declared_content_length(&fields)?;
+
+    let known = ProbeDirection::ALL
+        .into_iter()
+        .find(|direction| direction.probe_framing() == (declared, body));
+    let (direction, content_length, control_body) = if let Some(direction) = known {
+        let (content_length, control_body) = direction.aligned_framing();
+        (direction, content_length, control_body)
+    } else {
+        if !head_contains_transfer_encoding(head) {
+            return None;
+        }
+        let end = parse_chunked_message(body)?.end;
+        let direction = if declared < end {
+            ProbeDirection::ClTe
+        } else if declared > end && declared <= body.len() {
+            ProbeDirection::TeCl
+        } else {
+            return None;
+        };
+        (direction, end, &body[..end])
+    };
+
+    let request = replace_content_length(
+        head,
+        &fields,
+        content_length.to_string().as_bytes(),
+        control_body,
+    );
+    Some(AlignedControl { direction, request })
+}
+
+/// Rebuild a request from `head` with every Content-Length number in `fields`
+/// replaced and a new body attached. All other bytes are copied verbatim, and
+/// leading zeros are kept so an obfuscated spelling such as `006` stays one.
+fn replace_content_length(
+    head: &[u8],
+    fields: &[ContentLengthField],
+    content_length: &[u8],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut request = Vec::with_capacity(head.len() + content_length.len() + body.len());
+    let mut copied = 0;
+    for field in fields {
+        let digits = &head[field.span.clone()];
+        let zeros = digits.iter().take_while(|&&byte| byte == b'0').count();
+        request.extend_from_slice(&head[copied..field.span.start]);
+        request.extend_from_slice(&digits[..zeros.min(digits.len() - 1)]);
+        request.extend_from_slice(content_length);
+        copied = field.span.end;
+    }
+    request.extend_from_slice(&head[copied..]);
+    request.extend_from_slice(body);
+    request
+}
+
+fn head_contains_transfer_encoding(head: &[u8]) -> bool {
+    String::from_utf8_lossy(head)
+        .lines()
+        .skip(1)
+        .any(header_line_contains_transfer_encoding)
+}
+
+/// True for a TE.CL-direction request: bytes follow a complete chunked message.
+/// A CL.TE target keeps those bytes on its shared back-end connection, where they
+/// corrupt another client's request, so they must not be sent to a target already
+/// known to be vulnerable to CL.TE.
+pub fn leaves_chunked_residue(payload: &[u8]) -> bool {
+    if let Some(aligned) = build_aligned_control(payload) {
+        return aligned.direction == ProbeDirection::TeCl;
+    }
+    let Some(head_end) = find_bytes(payload, b"\r\n\r\n") else {
+        return false;
+    };
+    let (head, body) = payload.split_at(head_end + 4);
+    head_contains_transfer_encoding(head)
+        && parse_chunked_message(body).is_some_and(|message| message.end < body.len())
+}
+
+/// True for a request whose complete chunked message is longer than its
+/// Content-Length says, or may be read that way when the length is missing or
+/// oddly spelled. The counterpart of [`leaves_chunked_residue`]: a TE.CL target
+/// forwards the whole message, and the part beyond the Content-Length stays on
+/// its shared back-end connection. The `cl-te` probes are not affected, because
+/// their invalid chunk size keeps such a front-end from forwarding them.
+fn leaves_length_residue(payload: &[u8]) -> bool {
+    let Some(head_end) = find_bytes(payload, b"\r\n\r\n") else {
+        return false;
+    };
+    let (head, body) = payload.split_at(head_end + 4);
+    let Some(message) = parse_chunked_message(body) else {
+        return false;
+    };
+    let fields = content_length_fields(head);
+    head_contains_transfer_encoding(head)
+        && (fields.is_empty()
+            || fields
+                .iter()
+                .any(|field| field.value.is_none_or(|value| value < message.end)))
+}
+
+/// True when `payload` would strand bytes on the back-end connection of a target
+/// already known to be vulnerable in `direction`. The finding is established by
+/// then, so such a request would only put other clients at risk.
+pub fn strands_bytes(payload: &[u8], direction: ProbeDirection) -> bool {
+    match direction {
+        ProbeDirection::ClTe => leaves_chunked_residue(payload),
+        ProbeDirection::TeCl => leaves_length_residue(payload),
+    }
+}
+
+/// True when a request never ends its header block or declares more body bytes
+/// than it carries. Every server waits for the rest of the former, and every
+/// server that frames by Content-Length waits for the rest of the latter,
+/// vulnerable or not, so the resulting timeout cannot be told apart from a
+/// desync. Mutation can turn a valid probe into such a request.
+pub fn is_truncated_request(payload: &[u8]) -> bool {
+    let Some(head_end) = find_bytes(payload, b"\r\n\r\n") else {
+        return true;
+    };
+    let (head, body) = payload.split_at(head_end + 4);
+    // Which of several conflicting values a server uses is unknown, so any of
+    // them can make it wait.
+    content_length_fields(head)
+        .iter()
+        .any(|field| field.value.is_some_and(|value| value > body.len()))
+}
+
+/// What the interleaved control → probe rounds add to a finding.
+struct PairedEvidence {
+    direction: ProbeDirection,
+    /// Smallest lead of a control over the probe sent right after it.
+    min_delta: Duration,
+}
+
+/// [`observe_request`] for a confirmation round: one transport error is retried,
+/// because a single reset among seven requests must not discard a finding.
+async fn observe_for_confirmation(
+    params: &PayloadCheckParams<'_>,
+    request: &[u8],
+) -> Result<VulnerabilityInfo> {
+    match observe_request(params, request).await {
+        Err(_) => observe_request(params, request).await,
+        observed => observed,
+    }
+}
+
+/// Verdict on a probe that has an aligned control.
+enum PairedOutcome {
+    /// The probe was not slow, or a paired round did not reproduce it.
+    Clean,
+    /// The aligned control stalled as well, and not because request bodies are slow
+    /// here: the target reacts to the headers.
+    HeaderReactive,
+    Confirmed(VulnerabilityInfo, PairedEvidence),
+}
+
+/// True when a response took longer than `threshold_ms`, never came, or is a
+/// gateway timeout the baseline does not produce.
+fn is_stalled(
+    params: &PayloadCheckParams<'_>,
+    info: &VulnerabilityInfo,
+    threshold_ms: u128,
+) -> bool {
+    info.is_connection_timeout
+        || is_new_timeout_status(info.status_code, params.baseline_status_codes)
+        || info.duration.as_millis() > threshold_ms
+}
+
+/// Whether an ordinary request with a body of the same size, but without a
+/// Transfer-Encoding header, is slow as well.
+async fn plain_body_is_slow(params: &PayloadCheckParams<'_>, threshold_ms: u128) -> Result<bool> {
+    let request = build_control_request(params.attack_request);
+    let plain = observe_for_confirmation(params, request.as_bytes()).await?;
+    Ok(is_stalled(params, &plain, threshold_ms))
+}
+
+/// Send a probe and, if it stalls, confirm it with `PAIRED_ROUNDS` interleaved
+/// control → probe rounds. Every control must be fast and every probe slow.
+///
+/// The baseline requests have no body, so on a route that does slow work for
+/// every body (a login form, an upload) the control exceeds `slow_threshold`
+/// too. That says nothing about the framing: the threshold is raised to what a
+/// well-framed body costs here, for this probe and for the rest of the check,
+/// and a desync still has to be slower than that.
+///
+/// Interleaving matters: a target that slows down or starts blocking during the
+/// scan affects the control and the probe alike, whereas a block of retries
+/// followed by a block of controls can straddle such a change.
+async fn check_paired_payload(
+    params: &PayloadCheckParams<'_>,
+    aligned: &AlignedControl,
+    slow_threshold: &mut u128,
+) -> Result<PairedOutcome> {
+    let mut info = observe_request(params, params.attack_request).await?;
+    if !is_stalled(params, &info, *slow_threshold) {
+        return Ok(PairedOutcome::Clean);
+    }
+
+    let mut durations = vec![info.duration];
+    let mut min_delta = Duration::MAX;
+    for _ in 0..PAIRED_ROUNDS {
+        let control = observe_for_confirmation(params, &aligned.request).await?;
+        if is_stalled(params, &control, *slow_threshold) {
+            let answered = !is_stalled(params, &control, u128::MAX);
+            if !answered || !plain_body_is_slow(params, *slow_threshold).await? {
+                return Ok(PairedOutcome::HeaderReactive);
+            }
+            *slow_threshold = control.duration.as_millis() + PAIRED_DELTA_MS;
+            if !is_stalled(params, &info, *slow_threshold) {
+                return Ok(PairedOutcome::Clean);
+            }
+        }
+        let probe = observe_for_confirmation(params, params.attack_request).await?;
+        let delta = probe.duration.saturating_sub(control.duration);
+        // A 408/504 the control does not get is evidence on its own; any other
+        // probe has to trail its control by a clear margin.
+        let reproduced = is_stalled(params, &probe, *slow_threshold)
+            && (is_new_timeout_status(probe.status_code, params.baseline_status_codes)
+                || delta.as_millis() >= PAIRED_DELTA_MS);
+        if !reproduced {
+            return Ok(PairedOutcome::Clean);
+        }
+        durations.push(probe.duration);
+        min_delta = min_delta.min(delta);
+    }
+
+    // The median dampens a single transient spike in the reported latency.
+    info.duration = median_duration(&mut durations);
+    Ok(PairedOutcome::Confirmed(
+        info,
+        PairedEvidence {
+            direction: aligned.direction,
+            min_delta,
+        },
+    ))
 }
 
 /// Outcome of vulnerability confirmation across retries.
@@ -672,7 +1070,7 @@ struct ConfirmationResult {
 struct ControlObservation {
     duration: Duration,
     status_code: Option<u16>,
-    body_length: usize,
+    body_length: BodyLength,
     header_fingerprint: ResponseHeaderFingerprint,
     is_connection_timeout: bool,
 }
@@ -705,9 +1103,7 @@ fn payload_eligible_for_control(payload: &[u8]) -> bool {
     // Inspect header names rather than searching the whole header block so a
     // path or an unrelated `X-Transfer-Encoding` header cannot opt a payload
     // into a misleading control comparison.
-    head.lines()
-        .skip(1)
-        .any(header_line_contains_transfer_encoding)
+    head_contains_transfer_encoding(head.as_bytes())
 }
 
 /// Maximum bytes of synthetic body padding emitted by the control request.
@@ -716,6 +1112,9 @@ fn payload_eligible_for_control(payload: &[u8]) -> bool {
 const CONTROL_BODY_MAX_BYTES: usize = 4096;
 
 /// Build a "control" version of `payload` with smuggling artifacts removed.
+///
+/// Fallback for payloads without an aligned control (see
+/// [`build_aligned_control`]), e.g. the odd Content-Length values of `cl-edge`.
 ///
 /// Drops any Transfer-Encoding header (including common obfuscated variants)
 /// and the original Content-Length / body, then re-emits a well-formed request
@@ -831,23 +1230,23 @@ async fn observe_control_once(
     params: &PayloadCheckParams<'_>,
     control_request: &str,
 ) -> Option<ControlObservation> {
-    match send_request(
+    match send_probe(
         params.host,
         params.port,
-        control_request,
+        control_request.as_bytes(),
         params.timeout,
         params.verbose,
         params.use_tls,
     )
     .await
     {
-        Ok((response, duration)) => {
-            let status_line = response.lines().next().unwrap_or("");
+        Ok(answer) => {
+            let status_line = answer.response.lines().next().unwrap_or("");
             Some(ControlObservation {
-                duration,
+                duration: answer.duration,
                 status_code: parse_status_code(status_line),
-                body_length: response_body_length(&response),
-                header_fingerprint: ResponseHeaderFingerprint::from_response(&response),
+                body_length: BodyLength::of(&answer),
+                header_fingerprint: ResponseHeaderFingerprint::from_response(&answer.response),
                 is_connection_timeout: false,
             })
         }
@@ -855,7 +1254,7 @@ async fn observe_control_once(
             Some(ControlObservation {
                 duration: Duration::from_secs(params.timeout),
                 status_code: None,
-                body_length: 0,
+                body_length: BodyLength::exact(0),
                 header_fingerprint: ResponseHeaderFingerprint::default(),
                 is_connection_timeout: true,
             })
@@ -899,7 +1298,7 @@ async fn observe_control(
     }
     let duration = median_duration(&mut durations);
     let structural_samples = control_structure_samples(&samples);
-    let mut body_lengths: Vec<usize> = structural_samples
+    let mut body_lengths: Vec<BodyLength> = structural_samples
         .iter()
         .map(|sample| sample.body_length)
         .collect();
@@ -1069,21 +1468,20 @@ async fn observe_followup_divergence(
     let mut diverging = 0usize;
     let mut total = 0usize;
     for _ in 0..FOLLOWUP_PROBE_COUNT {
-        let res = send_request(
+        let res = send_probe(
             params.host,
             params.port,
-            &probe,
+            probe.as_bytes(),
             params.timeout,
             params.verbose,
             params.use_tls,
         )
         .await;
         match res {
-            Ok((response, _)) => {
+            Ok(answer) => {
                 total += 1;
-                let status_line = response.lines().next().unwrap_or("");
+                let status_line = answer.response.lines().next().unwrap_or("");
                 let status_code = parse_status_code(status_line);
-                let body_len = response_body_length(&response);
                 // Use structural status/body checks that exclude flake-prone 5xx
                 // and malformed responses so a transient gateway error cannot
                 // count as desync divergence.
@@ -1091,7 +1489,7 @@ async fn observe_followup_divergence(
                 let body_diverged = followup_body_diverged(
                     status_code,
                     baseline.status_code,
-                    body_len,
+                    BodyLength::of(&answer),
                     baseline.body_length,
                 );
                 if status_diverged || body_diverged {
@@ -1145,8 +1543,8 @@ fn followup_status_diverged(status_code: Option<u16>, baseline_status: Option<u1
 fn followup_body_diverged(
     status_code: Option<u16>,
     baseline_status: Option<u16>,
-    body_length: usize,
-    baseline_body_length: usize,
+    body_length: BodyLength,
+    baseline_body_length: BodyLength,
 ) -> bool {
     // A malformed response or a transient 5xx error page is not reliable body
     // evidence. Require both sides to have a known, non-5xx status before a
@@ -1179,10 +1577,10 @@ async fn count_structural_followup_divergence(
     let mut diverging = 0usize;
     let mut completed = 0usize;
     for _ in 0..FOLLOWUP_PROBE_COUNT {
-        if let Ok((response, _)) = send_request(
+        if let Ok(answer) = send_probe(
             params.host,
             params.port,
-            &probe,
+            probe.as_bytes(),
             params.timeout,
             params.verbose,
             params.use_tls,
@@ -1190,7 +1588,7 @@ async fn count_structural_followup_divergence(
         .await
         {
             completed += 1;
-            let status_line = response.lines().next().unwrap_or("");
+            let status_line = answer.response.lines().next().unwrap_or("");
             let status_code = parse_status_code(status_line);
             // Skip 5xx responses entirely — gateway/server errors are
             // flake-prone (overload, transient upstream failures) and are
@@ -1200,12 +1598,11 @@ async fn count_structural_followup_divergence(
             if matches!(status_code, Some(c) if c >= 500) {
                 continue;
             }
-            let body_len = response_body_length(&response);
             if followup_status_diverged(status_code, baseline.status_code)
                 || followup_body_diverged(
                     status_code,
                     baseline.status_code,
-                    body_len,
+                    BodyLength::of(&answer),
                     baseline.body_length,
                 )
             {
@@ -1216,49 +1613,76 @@ async fn count_structural_followup_divergence(
     (diverging, completed)
 }
 
+/// Send a request for what it leaves on the back-end connection, not for its
+/// answer. The whole response is read: hanging up early can make a proxy drop the
+/// very connection the plant is meant to poison.
+async fn send_plant(params: &PayloadCheckParams<'_>, request: &[u8]) {
+    let _ = send_request_bytes(
+        params.host,
+        params.port,
+        request,
+        params.timeout,
+        params.verbose,
+        params.use_tls,
+    )
+    .await;
+}
+
+/// Result of the second-request probe.
+enum SecondRequestOutcome {
+    /// Follow-up requests stayed clean, or a divergence did not reproduce.
+    Clean,
+    /// Follow-ups diverged after a benign plant too: the target itself changed
+    /// during the scan (blocked, rate limited), so the divergence proves nothing.
+    TargetStateChanged,
+    Desync(FollowupObservation),
+}
+
 /// Unconditional second-request desync probe, run only when the main payload
 /// loop found no direct anomaly. Some CL.TE desyncs return a perfectly normal
 /// response to the smuggling request itself and only corrupt the *following*
 /// request on the shared proxy↔backend connection (the classic "second-request"
-/// smuggling signature). We plant the first TE-carrying payload, then send
-/// fresh follow-up GETs and look for structural divergence from the baseline.
+/// smuggling signature).
 ///
-/// To suppress transient backend flakiness the divergence must reproduce across
-/// two independent plant+probe sequences — a single corrupted follow-up is not
-/// enough. Returns a `FollowupObservation` (with `second_request = true`) only
-/// when both sequences observed divergence.
+/// `params.attack_request` is the plant: it leaves one byte on the back-end
+/// connection of a CL.TE target. `benign_plant` is the same request with both
+/// framings aligned, so it leaves nothing. The sequence is plant, benign, plant,
+/// each followed by fresh GETs:
+///
+/// - both plant sequences must diverge from the baseline, which rules out a
+///   transient response change;
+/// - the benign sequence between them must not, which rules out a target that
+///   started answering every request differently. It runs after the first plant so
+///   that it also catches a block triggered by that plant, and only when the
+///   first plant diverged, so a clean target costs one sequence.
 async fn probe_second_request_desync(
     params: &PayloadCheckParams<'_>,
+    benign_plant: &[u8],
     path: &str,
     baseline: &BaselineMeasurement,
-) -> Option<FollowupObservation> {
-    const PLANT_PROBE_SEQUENCES: usize = 2;
-    let mut diverging_min = usize::MAX;
-    let mut completed_min = usize::MAX;
-    for _ in 0..PLANT_PROBE_SEQUENCES {
-        // Plant: send the smuggling payload to corrupt the shared upstream
-        // connection. Its own response is irrelevant here — the main loop has
-        // already established it carries no direct anomaly.
-        let _ = send_request_bytes(
-            params.host,
-            params.port,
-            params.attack_request,
-            params.timeout,
-            params.verbose,
-            params.use_tls,
-        )
-        .await;
-        let (d, completed) = count_structural_followup_divergence(params, path, baseline).await;
-        if d == 0 {
-            // Not reproduced → transient backend behavior, not a desync.
-            return None;
-        }
-        diverging_min = diverging_min.min(d);
-        completed_min = completed_min.min(completed);
+) -> SecondRequestOutcome {
+    // The plant's own response is irrelevant here: the main loop has already
+    // established that the target shows no direct anomaly.
+    send_plant(params, params.attack_request).await;
+    let first = count_structural_followup_divergence(params, path, baseline).await;
+    if first.0 == 0 {
+        return SecondRequestOutcome::Clean;
     }
-    Some(FollowupObservation {
-        diverging: diverging_min,
-        total: completed_min,
+
+    send_plant(params, benign_plant).await;
+    let benign = count_structural_followup_divergence(params, path, baseline).await;
+    if benign.0 > 0 {
+        return SecondRequestOutcome::TargetStateChanged;
+    }
+
+    send_plant(params, params.attack_request).await;
+    let second = count_structural_followup_divergence(params, path, baseline).await;
+    if second.0 == 0 {
+        return SecondRequestOutcome::Clean;
+    }
+    SecondRequestOutcome::Desync(FollowupObservation {
+        diverging: first.0.min(second.0),
+        total: first.1.min(second.1),
         second_request: true,
     })
 }
@@ -1270,12 +1694,16 @@ async fn probe_second_request_desync(
 /// is only claimed when there is enough material on at least one side to be
 /// confident the difference is structural — both sides being tiny (e.g., empty
 /// or minimal error pages) carries too little signal.
-fn bodies_diverge(attack_body: usize, control_body: usize) -> bool {
-    let larger = attack_body.max(control_body);
-    if larger < CONTROL_BODY_MIN_BYTES {
+///
+/// A smaller side that is only a lower bound proves nothing: the rest of that
+/// body was not read and may well close the gap.
+fn bodies_diverge(attack_body: BodyLength, control_body: BodyLength) -> bool {
+    let larger = attack_body.max(control_body).bytes;
+    let smaller = attack_body.min(control_body);
+    if larger < CONTROL_BODY_MIN_BYTES || !smaller.exact {
         return false;
     }
-    let smaller = attack_body.min(control_body) as u128;
+    let smaller = smaller.bytes as u128;
     let larger = larger as u128;
     smaller.saturating_mul(100) < larger.saturating_mul(CONTROL_BODY_DIVERGENCE_PCT)
 }
@@ -1303,8 +1731,9 @@ fn control_indicates_false_positive(
     // ESCAPE: attack and control returned structurally different response
     // bodies → the smuggling artifacts changed how the backend interpreted the
     // request (the canonical desync signature). Keep the finding regardless of
-    // timing/status similarity.
-    if bodies_diverge(attack.body_length, control.body_length) {
+    // timing/status similarity. An attack that timed out has no response, so its
+    // empty body and headers are not a difference in either escape.
+    if !attack.is_connection_timeout && bodies_diverge(attack.body_length, control.body_length) {
         return false;
     }
 
@@ -1312,10 +1741,11 @@ fn control_indicates_false_positive(
     // in Content-Type, Server, or the Content-Length header value is a strong
     // signal that the backend interpreted the request differently — i.e. a
     // desync — even when body lengths happen to be similar.
-    if attack
-        .header_fingerprint
-        .divergence_count(&control.header_fingerprint)
-        >= 2
+    if !attack.is_connection_timeout
+        && attack
+            .header_fingerprint
+            .divergence_count(&control.header_fingerprint)
+            >= 2
     {
         return false;
     }
@@ -1533,7 +1963,9 @@ fn collect_detection_signals(
     if baseline_noisy {
         signals.push("baseline_noisy".to_string());
     }
-    if let Some(c) = control {
+    if let Some(c) = control
+        && !info.is_connection_timeout
+    {
         if bodies_diverge(info.body_length, c.body_length) {
             signals.push("body_divergence_vs_control".to_string());
         }
@@ -1555,33 +1987,56 @@ fn collect_detection_signals(
     signals
 }
 
+/// A confirmed finding carried out of the attack loop.
+struct VulnerabilityFinding {
+    payload_index: usize,
+    payload: Vec<u8>,
+    info: VulnerabilityInfo,
+    /// Observation of the framing-stripped control (payloads without an aligned
+    /// control only).
+    control: Option<ControlObservation>,
+    followup: Option<FollowupObservation>,
+    /// Desync direction, when the payload tests a single one.
+    direction: Option<ProbeDirection>,
+    /// Smallest lead of the aligned control over the probe.
+    min_delta: Option<Duration>,
+}
+
 /// Build the final `CheckResult` from collected scan state.
-#[allow(clippy::type_complexity)]
 fn build_check_result(
     check_name: &str,
     normal_status: String,
     normal_duration: Duration,
-    vulnerability: Option<(
-        usize,
-        Vec<u8>,
-        VulnerabilityInfo,
-        Option<ControlObservation>,
-        Option<FollowupObservation>,
-    )>,
+    vulnerability: Option<VulnerabilityFinding>,
     timing_threshold: u128,
     baseline_noisy: bool,
     diagnostics: Vec<String>,
 ) -> (CheckResult, Option<(usize, Vec<u8>)>) {
-    if let Some((idx, payload, info, control, followup)) = vulnerability {
+    if let Some(finding) = vulnerability {
+        let VulnerabilityFinding {
+            payload_index: idx,
+            payload,
+            info,
+            ..
+        } = finding;
         let confidence = compute_confidence(&info, timing_threshold, baseline_noisy);
-        let detection_signals = collect_detection_signals(
+        let mut detection_signals = collect_detection_signals(
             &info,
             normal_duration,
             timing_threshold,
             baseline_noisy,
-            control.as_ref(),
-            followup.as_ref(),
+            finding.control.as_ref(),
+            finding.followup.as_ref(),
         );
+        if let Some(direction) = finding.direction {
+            detection_signals.push(format!("direction:{}", direction.label()));
+        }
+        if let Some(delta) = finding.min_delta {
+            detection_signals.push(format!(
+                "aligned_control_fast:{PAIRED_ROUNDS}/{PAIRED_ROUNDS}"
+            ));
+            detection_signals.push(format!("delay_vs_control:{}ms", delta.as_millis()));
+        }
         let attack_status = info.status;
         let attack_duration_ms = info.duration.as_millis() as u64;
         let result = CheckResult {
@@ -1622,18 +2077,6 @@ fn build_check_result(
     }
 }
 
-/// Runs a set of attack requests for a given check type.
-/// A confirmed finding carried out of the attack loop: `(payload index, payload
-/// string, anomaly info, optional differential-control observation, optional
-/// follow-up divergence)`.
-type VulnerabilityFinding = (
-    usize,
-    Vec<u8>,
-    VulnerabilityInfo,
-    Option<ControlObservation>,
-    Option<FollowupObservation>,
-);
-
 /// Baseline timing measurement together with the derived anomaly threshold.
 struct TimingContext {
     baseline: BaselineMeasurement,
@@ -1642,6 +2085,9 @@ struct TimingContext {
     attack_status_observations: Vec<Option<u16>>,
     /// Milliseconds at or above which an attack response is timing-anomalous.
     timing_threshold: u128,
+    /// Milliseconds above which a probe with an aligned control is worth
+    /// confirming (see [`PAIRED_DELTA_MS`]).
+    paired_threshold: u128,
     /// Whether per-request baseline variance is large enough to demote
     /// timing-only findings (see [`baseline_is_noisy`]).
     baseline_noisy: bool,
@@ -1717,44 +2163,86 @@ async fn establish_timing_context(params: &CheckParams<'_>) -> Result<TimingCont
         median_baseline.as_millis() * TIMING_MULTIPLIER,
         max_baseline.as_millis() + BASELINE_NOISE_BUFFER_MS,
     );
+    let paired_threshold = max_baseline.as_millis() + PAIRED_DELTA_MS;
     let baseline_noisy = baseline_is_noisy(median_baseline, max_baseline);
 
     Ok(TimingContext {
         baseline,
         attack_status_observations,
         timing_threshold,
+        paired_threshold,
         baseline_noisy,
     })
+}
+
+/// The second-request probe belongs to the CL.TE check alone: it plants CL.TE
+/// residue, so running it once per check only repeats the same requests.
+fn is_cl_te_check(check_name: &str) -> bool {
+    check_name.eq_ignore_ascii_case("cl-te") || check_name.eq_ignore_ascii_case("cl.te")
+}
+
+/// Plant for the second-request probe and its benign twin, derived from the
+/// check's plain `Transfer-Encoding: chunked` probe. The plant carries
+/// `Content-Length: 6` over `0\r\n\r\nG`: a CL.TE back-end answers normally and
+/// keeps the `G` for the next request. The timing probes cannot serve as a plant
+/// because they leave nothing behind.
+fn second_request_plants(attack_requests: &[Vec<u8>]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+    const PLAIN_TE_LINE: &[u8] = b"\r\nTransfer-Encoding: chunked\r\n\r\n";
+    attack_requests
+        .iter()
+        .enumerate()
+        .find_map(|(index, request)| {
+            find_bytes(request, PLAIN_TE_LINE)?;
+            let (head, _) = request.split_at(find_bytes(request, b"\r\n\r\n")? + 4);
+            let fields = content_length_fields(head);
+            declared_content_length(&fields)?;
+            let with_framing = |content_length: &[u8], body: &[u8]| {
+                replace_content_length(head, &fields, content_length, body)
+            };
+            Some((
+                index,
+                with_framing(b"6", b"0\r\n\r\nG"),
+                with_framing(b"5", b"0\r\n\r\n"),
+            ))
+        })
 }
 
 /// Fallback probe, run only when the main loop found no direct anomaly and did
 /// not early-terminate. Catches CL.TE desyncs whose attack response is itself
 /// benign and only the FOLLOWING request on the shared upstream connection is
 /// corrupted. Returns a synthesized (benign-info) finding when the follow-up
-/// probes diverge from baseline, or `None` when there is no eligible plant
-/// payload or the follow-up probes stay clean.
+/// probes diverge from baseline, or a diagnostic when they diverge because the
+/// target changed its answers for every request.
 async fn attempt_second_request_desync(
     params: &CheckParams<'_>,
     baseline: &BaselineMeasurement,
     timing_threshold: u128,
-) -> Option<VulnerabilityFinding> {
-    let (idx, plant_payload) = params
-        .attack_requests
-        .iter()
-        .enumerate()
-        .find(|(_, p)| payload_eligible_for_control(p))?;
+) -> (Option<VulnerabilityFinding>, Option<String>) {
+    let Some((payload_index, plant, benign_plant)) = second_request_plants(&params.attack_requests)
+    else {
+        return (None, None);
+    };
 
     let payload_params = PayloadCheckParams {
         host: params.host,
         port: params.port,
-        attack_request: plant_payload,
+        attack_request: &plant,
         timeout: params.timeout,
         verbose: params.verbose,
         use_tls: params.use_tls,
         timing_threshold,
         baseline_status_codes: &baseline.status_observations,
     };
-    let followup = probe_second_request_desync(&payload_params, params.path, baseline).await?;
+    let followup =
+        match probe_second_request_desync(&payload_params, &benign_plant, params.path, baseline)
+            .await
+        {
+            SecondRequestOutcome::Clean => return (None, None),
+            SecondRequestOutcome::TargetStateChanged => {
+                return (None, Some("target_state_changed".to_string()));
+            }
+            SecondRequestOutcome::Desync(followup) => followup,
+        };
 
     if params.verbose {
         println!(
@@ -1776,9 +2264,31 @@ async fn attempt_second_request_desync(
         header_fingerprint: ResponseHeaderFingerprint::default(),
         is_connection_timeout: false,
     };
-    Some((idx, plant_payload.clone(), info, None, Some(followup)))
+    let finding = VulnerabilityFinding {
+        payload_index,
+        payload: plant,
+        info,
+        control: None,
+        followup: Some(followup),
+        direction: Some(ProbeDirection::ClTe),
+        min_delta: None,
+    };
+    (Some(finding), None)
 }
 
+fn log_payload_error(params: &CheckParams<'_>, payload_index: usize, error: &SmugglexError) {
+    if params.verbose {
+        println!(
+            "\n{} Error during {} attack request (payload {}): {}",
+            "[!]".yellow(),
+            params.check_name,
+            payload_index,
+            error
+        );
+    }
+}
+
+/// Runs a set of attack requests for a given check type.
 pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult> {
     let total_requests = params.attack_requests.len();
 
@@ -1793,6 +2303,7 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
         baseline,
         attack_status_observations,
         timing_threshold,
+        mut paired_threshold,
         baseline_noisy,
     } = establish_timing_context(&params).await?;
     let normal_status = baseline.status.clone();
@@ -1804,6 +2315,7 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
     // the backend produces the same shape-dependent anomaly for every
     // variant — that's a strong signal the responses are not smuggling.
     let mut consecutive_fp_rejections: usize = 0;
+    let mut header_reactive_rejections: usize = 0;
     let mut early_termination: Option<String> = None;
 
     for (i, attack_request) in params.attack_requests.iter().enumerate() {
@@ -1835,6 +2347,49 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
             timing_threshold,
             baseline_status_codes: &attack_status_observations,
         };
+
+        // Payloads with an aligned control are decided by paired rounds alone.
+        // The body/header/follow-up escapes below compare against a control
+        // without the Transfer-Encoding header, so they would keep a target that
+        // merely reacts to that header.
+        if let Some(aligned) = build_aligned_control(attack_request) {
+            consecutive_fp_rejections = 0;
+            match check_paired_payload(&payload_params, &aligned, &mut paired_threshold).await {
+                Ok(PairedOutcome::Clean) => {}
+                Ok(PairedOutcome::HeaderReactive) => {
+                    header_reactive_rejections += 1;
+                    if params.verbose {
+                        println!(
+                            "  {} {} payload #{} rejected as false positive (the aligned control stalled too)",
+                            "[*]".cyan(),
+                            params.check_name,
+                            i,
+                        );
+                    }
+                    if header_reactive_rejections >= HEADER_REACTIVE_LIMIT {
+                        early_termination =
+                            Some("early_termination:header_reactive_stall".to_string());
+                        break;
+                    }
+                }
+                Ok(PairedOutcome::Confirmed(info, evidence)) => {
+                    let followup =
+                        observe_followup_divergence(&payload_params, params.path, &baseline).await;
+                    vulnerability_info = Some(VulnerabilityFinding {
+                        payload_index: i,
+                        payload: attack_request.clone(),
+                        info,
+                        control: None,
+                        followup: Some(followup),
+                        direction: Some(evidence.direction),
+                        min_delta: Some(evidence.min_delta),
+                    });
+                    break;
+                }
+                Err(e) => log_payload_error(&params, i, &e),
+            }
+            continue;
+        }
 
         match check_single_payload(&payload_params).await {
             Ok(Some(mut info)) => {
@@ -1908,13 +2463,15 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
                         continue;
                     }
 
-                    vulnerability_info = Some((
-                        i,
-                        attack_request.clone(),
+                    vulnerability_info = Some(VulnerabilityFinding {
+                        payload_index: i,
+                        payload: attack_request.clone(),
                         info,
-                        control_observation,
-                        followup_observation,
-                    ));
+                        control: control_observation,
+                        followup: followup_observation,
+                        direction: None,
+                        min_delta: None,
+                    });
                     break;
                 } else {
                     // Initial detection didn't confirm — payload was not a
@@ -1934,27 +2491,22 @@ pub async fn run_checks_for_type(params: CheckParams<'_>) -> Result<CheckResult>
                 // Otherwise FP, FP, Err, FP would abandon the check on flaky
                 // networks (false negative).
                 consecutive_fp_rejections = 0;
-                if params.verbose {
-                    println!(
-                        "\n{} Error during {} attack request (payload {}): {}",
-                        "[!]".yellow(),
-                        params.check_name,
-                        i,
-                        e
-                    );
-                }
+                log_payload_error(&params, i, &e);
             }
         }
     }
 
+    let mut diagnostics: Vec<String> = early_termination.into_iter().collect();
+
     // Second-request desync probe: only when the main loop found no direct
     // anomaly and did not early-terminate.
-    if vulnerability_info.is_none() && early_termination.is_none() {
-        vulnerability_info =
+    if is_cl_te_check(params.check_name) && vulnerability_info.is_none() && diagnostics.is_empty() {
+        let (finding, diagnostic) =
             attempt_second_request_desync(&params, &baseline, timing_threshold).await;
+        vulnerability_info = finding;
+        diagnostics.extend(diagnostic);
     }
 
-    let diagnostics: Vec<String> = early_termination.into_iter().collect();
     let (result, exported) = build_check_result(
         params.check_name,
         normal_status,
@@ -1991,6 +2543,186 @@ mod tests {
         let payload = b"GET / HTTP/1.1\r\nhOsT: vhost.example:8443\r\nConnection: close\r\n\r\n";
         assert_eq!(payload_authority(payload), Some("vhost.example:8443"));
         assert_eq!(payload_authority(b"GET / HTTP/1.1\r\n\r\n"), None);
+    }
+
+    /// Request with `te_lines` spliced in raw, in the layout of the TE families.
+    fn te_request(content_length: &str, te_lines: &[u8], body: &[u8]) -> Vec<u8> {
+        [
+            b"POST /a HTTP/1.1\r\nHost: x\r\nCookie: s=1\r\nContent-Length: ".as_slice(),
+            content_length.as_bytes(),
+            b"\r\n",
+            te_lines,
+            b"\r\n\r\n",
+            body,
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn aligned_control_changes_only_content_length_and_body() {
+        let techniques: [&[u8]; 4] = [
+            b"Transfer-Encoding: chunked",
+            // obfuscated: folded behind another header
+            b"Foo: bar\r\n Transfer-Encoding: chunked",
+            // raw non-UTF-8 bytes, in the name and in place of a letter
+            b"Transfer-Encoding\xA0: chunked",
+            b"Transf\x82r-Encoding: chunked",
+        ];
+        for te_lines in techniques {
+            for (direction, probe, control) in [
+                (
+                    ProbeDirection::ClTe,
+                    te_request("4", te_lines, b"1\r\nZ\r\nQ\r\n\r\n"),
+                    te_request("11", te_lines, b"1\r\nZ\r\n0\r\n\r\n"),
+                ),
+                (
+                    ProbeDirection::TeCl,
+                    te_request("6", te_lines, b"0\r\n\r\nX"),
+                    te_request("5", te_lines, b"0\r\n\r\n"),
+                ),
+            ] {
+                let aligned = build_aligned_control(&probe).expect("control can be derived");
+                assert_eq!(aligned.direction, direction);
+                assert_eq!(aligned.request, control, "{te_lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_control_covers_the_whole_te_corpus() {
+        use crate::payloads::{get_cl_te_payloads, get_te_cl_payloads, get_te_te_payloads};
+        for generate in [get_cl_te_payloads, get_te_cl_payloads, get_te_te_payloads] {
+            for probe in generate("/", "h.test", "POST", &[], &[]) {
+                let aligned = build_aligned_control(&probe);
+                assert!(aligned.is_some(), "{:?}", String::from_utf8_lossy(&probe));
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_control_keeps_cl_edge_spellings() {
+        const TE: &[u8] = b"Transfer-Encoding: chunked";
+        let aligned = build_aligned_control(&te_request("006", TE, b"0\r\n\r\nG")).unwrap();
+        assert_eq!(aligned.request, te_request("005", TE, b"0\r\n\r\n"));
+
+        // Every duplicate is aligned, and a chunk extension is part of the probe.
+        let probe = te_request("6\r\nContent-Length: 6", TE, b"1;a=b\r\nA\r\n0\r\n\r\n");
+        let aligned = build_aligned_control(&probe).unwrap();
+        assert_eq!(aligned.direction, ProbeDirection::ClTe);
+        assert_eq!(
+            aligned.request,
+            te_request("15\r\nContent-Length: 15", TE, b"1;a=b\r\nA\r\n0\r\n\r\n")
+        );
+    }
+
+    #[test]
+    fn aligned_control_needs_one_decimal_length_within_the_body() {
+        const TE: &[u8] = b"Transfer-Encoding: chunked";
+        for odd in [
+            "+6",
+            "-1",
+            "0x06",
+            "6.0",
+            "6e0",
+            "6\0",
+            "0\r\nContent-Length: 6",
+        ] {
+            let probe = te_request(odd, TE, b"0\r\n\r\nG");
+            assert!(build_aligned_control(&probe).is_none(), "{odd:?}");
+            assert!(leaves_chunked_residue(&probe), "{odd:?}");
+        }
+        // Over-declared, already aligned, and not a TE request.
+        for probe in [
+            te_request("100", TE, b"0\r\n\r\n"),
+            te_request("5", TE, b"0\r\n\r\n"),
+            te_request("5", b"X-A: b", b"1\r\nA\r\n0\r\n\r\n"),
+        ] {
+            assert!(build_aligned_control(&probe).is_none());
+            assert!(!leaves_chunked_residue(&probe));
+        }
+    }
+
+    #[test]
+    fn length_residue_is_what_a_te_cl_target_strands() {
+        const TE: &[u8] = b"Transfer-Encoding: chunked";
+        const LONG: &[u8] = b"1\r\nA\r\n0\r\n\r\n";
+        for probe in [
+            te_request("4", TE, LONG),
+            te_request("0", TE, LONG),
+            te_request("6", TE, b"1;ext=val\r\nA\r\n0\r\n\r\n"),
+            // A back-end may read an odd spelling as anything, including zero.
+            te_request("0x06", TE, b"0\r\n\r\nG"),
+        ] {
+            assert!(strands_bytes(&probe, ProbeDirection::TeCl));
+        }
+        for probe in [
+            // The timing probes of both directions, and their controls.
+            te_request("4", TE, b"1\r\nZ\r\nQ\r\n\r\n"),
+            te_request("6", TE, b"0\r\n\r\nX"),
+            te_request("11", TE, LONG),
+            te_request("5", TE, b"0\r\n\r\n"),
+            // Both hops frame this one by Content-Length.
+            te_request("4", b"X-A: b", LONG),
+        ] {
+            assert!(!strands_bytes(&probe, ProbeDirection::TeCl));
+        }
+    }
+
+    #[test]
+    fn a_lower_bound_is_not_a_smaller_body() {
+        let page = BodyLength::exact(500_000);
+        let cut = BodyLength {
+            bytes: DEFAULT_BODY_CAP,
+            exact: false,
+        };
+        // The same page, once with a declared length and once chunked.
+        assert!(!bodies_diverge(page, cut));
+        assert!(!bodies_diverge(cut, page));
+        // A small error page is smaller than whatever the cut body was.
+        assert!(bodies_diverge(BodyLength::exact(20), cut));
+        assert!(bodies_diverge(cut, BodyLength::exact(20)));
+    }
+
+    #[test]
+    fn second_request_plants_differ_by_the_residue_only() {
+        let payloads = vec![
+            te_request("4", b"Transfer-Encoding : chunked", b"1\r\nZ\r\nQ\r\n\r\n"),
+            te_request("4", b"Transfer-Encoding: chunked", b"1\r\nZ\r\nQ\r\n\r\n"),
+        ];
+        let (index, plant, benign) = second_request_plants(&payloads).unwrap();
+        assert_eq!(index, 1, "the plant uses the plain header");
+        let te = b"Transfer-Encoding: chunked";
+        assert_eq!(plant, te_request("6", te, b"0\r\n\r\nG"));
+        assert_eq!(benign, te_request("5", te, b"0\r\n\r\n"));
+        assert!(second_request_plants(&payloads[..1]).is_none());
+    }
+
+    #[test]
+    fn sub_second_timing_never_reaches_high_confidence() {
+        // Fast target: 5ms baseline, so the strict threshold is 505ms.
+        for status_code in [Some(200), Some(400), Some(408), Some(504)] {
+            let info = info(900, status_code, false);
+            assert_eq!(compute_confidence(&info, 505, false), Confidence::Medium);
+        }
+    }
+
+    #[test]
+    fn timed_out_attack_has_no_body_to_diverge() {
+        // The control stalled just short of the timeout: the attack's missing
+        // response must not count as a structural difference.
+        let attack = info(3000, None, true);
+        let control = ControlObservation {
+            duration: Duration::from_millis(2900),
+            status_code: Some(200),
+            body_length: BodyLength::exact(1000),
+            header_fingerprint: ResponseHeaderFingerprint::from_response(
+                "HTTP/1.1 200 OK\r\nServer: x\r\nContent-Type: text/html\r\n\r\n",
+            ),
+            is_connection_timeout: false,
+        };
+        assert!(control_indicates_false_positive(
+            &attack, &control, None, 1000
+        ));
     }
 
     #[test]
@@ -2120,14 +2852,14 @@ mod tests {
             status: "HTTP/1.1 504".into(),
             status_code: Some(504),
             duration: Duration::from_millis(500),
-            body_length: 20,
+            body_length: BodyLength::exact(20),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
         let control = ControlObservation {
             duration: Duration::from_millis(50),
             status_code: Some(504),
-            body_length: 20,
+            body_length: BodyLength::exact(20),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2142,14 +2874,14 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(2000),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
         let control = ControlObservation {
             duration: Duration::from_millis(1500), // 75% of attack
             status_code: Some(200),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2164,14 +2896,14 @@ mod tests {
             ControlObservation {
                 duration: Duration::from_millis(20),
                 status_code: Some(200),
-                body_length: 13,
+                body_length: BodyLength::exact(13),
                 header_fingerprint: ResponseHeaderFingerprint::default(),
                 is_connection_timeout: false,
             },
             ControlObservation {
                 duration: Duration::from_millis(100),
                 status_code: Some(503),
-                body_length: 1000,
+                body_length: BodyLength::exact(1000),
                 header_fingerprint: ResponseHeaderFingerprint::default(),
                 is_connection_timeout: false,
             },
@@ -2186,14 +2918,14 @@ mod tests {
             ControlObservation {
                 duration: Duration::from_millis(20),
                 status_code: Some(200),
-                body_length: 13,
+                body_length: BodyLength::exact(13),
                 header_fingerprint: ResponseHeaderFingerprint::default(),
                 is_connection_timeout: false,
             },
             ControlObservation {
                 duration: Duration::from_millis(100),
                 status_code: Some(504),
-                body_length: 0,
+                body_length: BodyLength::exact(0),
                 header_fingerprint: ResponseHeaderFingerprint::default(),
                 is_connection_timeout: false,
             },
@@ -2208,14 +2940,14 @@ mod tests {
             status: "HTTP/1.1 504".into(),
             status_code: Some(504),
             duration: Duration::from_millis(2000),
-            body_length: 0,
+            body_length: BodyLength::exact(0),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
         let control = ControlObservation {
             duration: Duration::from_millis(50), // 2.5% of attack — different shape
             status_code: Some(200),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2227,8 +2959,11 @@ mod tests {
     #[test]
     fn body_divergence_ignores_when_both_tiny() {
         // Both sides below CONTROL_BODY_MIN_BYTES → not enough signal.
-        assert!(!bodies_diverge(5, 5));
-        assert!(!bodies_diverge(20, 30));
+        assert!(!bodies_diverge(BodyLength::exact(5), BodyLength::exact(5)));
+        assert!(!bodies_diverge(
+            BodyLength::exact(20),
+            BodyLength::exact(30)
+        ));
     }
 
     #[test]
@@ -2236,21 +2971,36 @@ mod tests {
         // One side tiny, the other substantial — that IS structural divergence.
         // (Real smuggling case: attack returns small error page, control returns
         // full normal response.)
-        assert!(bodies_diverge(10, 1000));
-        assert!(bodies_diverge(1000, 10));
+        assert!(bodies_diverge(
+            BodyLength::exact(10),
+            BodyLength::exact(1000)
+        ));
+        assert!(bodies_diverge(
+            BodyLength::exact(1000),
+            BodyLength::exact(10)
+        ));
     }
 
     #[test]
     fn body_divergence_detects_large_size_difference() {
         // 200 bytes vs 50 bytes: 50/200 = 25% < 75% threshold → diverge.
-        assert!(bodies_diverge(200, 50));
-        assert!(bodies_diverge(50, 200));
+        assert!(bodies_diverge(
+            BodyLength::exact(200),
+            BodyLength::exact(50)
+        ));
+        assert!(bodies_diverge(
+            BodyLength::exact(50),
+            BodyLength::exact(200)
+        ));
     }
 
     #[test]
     fn body_divergence_skips_close_sizes() {
         // 200 bytes vs 180 bytes: 180/200 = 90% > 75% → not divergent.
-        assert!(!bodies_diverge(200, 180));
+        assert!(!bodies_diverge(
+            BodyLength::exact(200),
+            BodyLength::exact(180)
+        ));
     }
 
     #[test]
@@ -2261,14 +3011,14 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(2000),
-            body_length: 50, // small response (e.g., error page)
+            body_length: BodyLength::exact(50), // small response (e.g., error page)
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
         let control = ControlObservation {
             duration: Duration::from_millis(1900), // 95% of attack — very similar timing
             status_code: Some(200),
-            body_length: 5000, // large response (normal content)
+            body_length: BodyLength::exact(5000), // large response (normal content)
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2293,7 +3043,7 @@ mod tests {
             status: String::new(),
             status_code,
             duration: Duration::from_millis(duration_ms),
-            body_length: 0,
+            body_length: BodyLength::exact(0),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: is_timeout,
         }
@@ -2441,7 +3191,7 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(2000),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2455,7 +3205,7 @@ mod tests {
             status: "HTTP/1.1 504".into(),
             status_code: Some(504),
             duration: Duration::from_millis(2000),
-            body_length: 0,
+            body_length: BodyLength::exact(0),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2469,7 +3219,7 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(5000),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2507,7 +3257,7 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(2000),
-            body_length: 200,
+            body_length: BodyLength::exact(200),
             header_fingerprint: ResponseHeaderFingerprint::from_response(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nServer: backend-v2\r\nContent-Length: 200\r\n\r\n",
             ),
@@ -2516,7 +3266,7 @@ mod tests {
         let control = ControlObservation {
             duration: Duration::from_millis(1900),
             status_code: Some(200),
-            body_length: 210,
+            body_length: BodyLength::exact(210),
             header_fingerprint: ResponseHeaderFingerprint::from_response(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: proxy-edge\r\nContent-Length: 210\r\n\r\n",
             ),
@@ -2537,7 +3287,7 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(2000),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::from_response(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: nginx\r\nContent-Length: 13\r\n\r\n",
             ),
@@ -2546,7 +3296,7 @@ mod tests {
         let control = ControlObservation {
             duration: Duration::from_millis(1800),
             status_code: Some(200),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::from_response(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: nginx-alt\r\nContent-Length: 13\r\n\r\n",
             ),
@@ -2563,14 +3313,14 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(2000),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
         let control = ControlObservation {
             duration: Duration::from_millis(1900), // very similar timing
             status_code: Some(200),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2595,14 +3345,14 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(2000),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
         let control = ControlObservation {
             duration: Duration::from_millis(1900),
             status_code: Some(200),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2652,7 +3402,7 @@ mod tests {
         let control = |status_code: u16, is_connection_timeout: bool| ControlObservation {
             duration: Duration::from_millis(60),
             status_code: Some(status_code),
-            body_length: 0,
+            body_length: BodyLength::exact(0),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout,
         };
@@ -2685,10 +3435,30 @@ mod tests {
 
     #[test]
     fn followup_body_divergence_requires_known_non_5xx_statuses() {
-        assert!(followup_body_diverged(Some(200), Some(200), 100, 32));
-        assert!(!followup_body_diverged(Some(503), Some(200), 1000, 32));
-        assert!(!followup_body_diverged(None, Some(200), 1000, 32));
-        assert!(!followup_body_diverged(Some(200), None, 1000, 32));
+        assert!(followup_body_diverged(
+            Some(200),
+            Some(200),
+            BodyLength::exact(100),
+            BodyLength::exact(32)
+        ));
+        assert!(!followup_body_diverged(
+            Some(503),
+            Some(200),
+            BodyLength::exact(1000),
+            BodyLength::exact(32)
+        ));
+        assert!(!followup_body_diverged(
+            None,
+            Some(200),
+            BodyLength::exact(1000),
+            BodyLength::exact(32)
+        ));
+        assert!(!followup_body_diverged(
+            Some(200),
+            None,
+            BodyLength::exact(1000),
+            BodyLength::exact(32)
+        ));
     }
 
     #[test]
@@ -2697,7 +3467,7 @@ mod tests {
             status: "HTTP/1.1 200 OK".into(),
             status_code: Some(200),
             duration: Duration::from_millis(5),
-            body_length: 500,
+            body_length: BodyLength::exact(500),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2744,14 +3514,14 @@ mod tests {
             status: "HTTP/1.1 504".into(),
             status_code: Some(504),
             duration: Duration::from_millis(2000),
-            body_length: 100,
+            body_length: BodyLength::exact(100),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
         let control = ControlObservation {
             duration: Duration::from_millis(50),
             status_code: Some(504),
-            body_length: 1000,
+            body_length: BodyLength::exact(1000),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2770,14 +3540,14 @@ mod tests {
             status: "HTTP/1.1 200".into(),
             status_code: Some(200),
             duration: Duration::from_millis(2000),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
         let control = ControlObservation {
             duration: Duration::from_millis(1900), // very similar timing
             status_code: Some(200),
-            body_length: 13,
+            body_length: BodyLength::exact(13),
             header_fingerprint: ResponseHeaderFingerprint::default(),
             is_connection_timeout: false,
         };
@@ -2826,19 +3596,23 @@ mod tests {
         assert!(!one_response.has_corroborated_divergence());
     }
 
+    fn answered(response: &str, millis: u64) -> Result<CappedResponse> {
+        Ok(CappedResponse {
+            response: response.to_string(),
+            duration: Duration::from_millis(millis),
+            body_length: response_body_length(response),
+            truncated: false,
+            body_length_exact: true,
+        })
+    }
+
     #[test]
     fn aggregate_baseline_tolerates_partial_probe_failure() {
         // A single failed probe among successes must not discard the baseline.
-        let results: Vec<Result<(String, Duration)>> = vec![
-            Ok((
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
-                Duration::from_millis(100),
-            )),
+        let results = vec![
+            answered("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 100),
             Err(SmugglexError::Io("connection reset".into())),
-            Ok((
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
-                Duration::from_millis(120),
-            )),
+            answered("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 120),
         ];
         let baseline = aggregate_baseline(results).expect("survivors should yield a baseline");
         assert_eq!(
@@ -2851,7 +3625,7 @@ mod tests {
 
     #[test]
     fn aggregate_baseline_errors_only_when_all_probes_fail() {
-        let results: Vec<Result<(String, Duration)>> = vec![
+        let results = vec![
             Err(SmugglexError::Io("reset".into())),
             Err(SmugglexError::Timeout("timed out".into())),
         ];
@@ -2863,40 +3637,30 @@ mod tests {
 
     #[test]
     fn aggregate_baseline_ignores_a_last_sample_outlier() {
-        let results: Vec<Result<(String, Duration)>> = vec![
-            Ok((
-                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhey".to_string(),
-                Duration::from_millis(100),
-            )),
-            Ok((
-                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhey".to_string(),
-                Duration::from_millis(120),
-            )),
-            Ok((
-                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\n\r\nerror body"
-                    .to_string(),
-                Duration::from_millis(130),
-            )),
+        let results = vec![
+            answered("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhey", 100),
+            answered("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhey", 120),
+            answered(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\n\r\nerror body",
+                130,
+            ),
         ];
         let baseline = aggregate_baseline(results).expect("successful samples yield a baseline");
         assert_eq!(baseline.status_code, Some(200));
-        assert_eq!(baseline.body_length, 3);
+        assert_eq!(baseline.body_length, BodyLength::exact(3));
         assert_eq!(baseline.status, "HTTP/1.1 200 OK");
     }
 
     #[test]
     fn aggregate_baseline_prefers_known_status_on_a_tie() {
-        let results: Vec<Result<(String, Duration)>> = vec![
-            Ok(("malformed response".to_string(), Duration::from_millis(10))),
-            Ok((
-                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhey".to_string(),
-                Duration::from_millis(20),
-            )),
+        let results = vec![
+            answered("malformed response", 10),
+            answered("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhey", 20),
         ];
         let baseline = aggregate_baseline(results).expect("successful samples yield a baseline");
         assert_eq!(baseline.status_code, Some(200));
         assert_eq!(baseline.status, "HTTP/1.1 200 OK");
-        assert_eq!(baseline.body_length, 3);
+        assert_eq!(baseline.body_length, BodyLength::exact(3));
     }
 
     #[test]
