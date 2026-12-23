@@ -52,7 +52,7 @@ The checks of one target share what they learn. If the target starts blocking or
 
 `0-cl` is opt-in. It holds back a request body and needs a path that the server answers without waiting for it, such as a static file or a redirect. A deadlock alone is recorded as a diagnostic. See [0.CL](/checks/0-cl/).
 
-`h2-downgrade` speaks real HTTP/2 (ALPN `h2`) to detect H2.CL / H2.TE and only runs on `https` targets; it connects directly and does not route through `--proxy`.
+`h2-downgrade` speaks real HTTP/2 (ALPN `h2`) to detect H2.CL / H2.TE and only runs on `https` targets. When `--proxy` is set, the HTTP/2 connection uses the same CONNECT tunnel as the HTTP/1.x checks.
 
 `parser-discrepancy` is opt-in. It looks for a header that one of two servers reads and the other misses, and needs no timeouts for it. `--thorough` adds an audit that compares a sample of CL/TE payloads with unambiguous control requests. It reports only repeatable timeouts and records other differences in the JSON diagnostics. `--max-payloads` limits both together, masked headers first. See [Parser Discrepancy](/checks/parser-discrepancy/).
 
