@@ -902,11 +902,11 @@ async fn test_finding_survives_a_later_ban() {
     }
 }
 
-/// A ban that starts during parser-discrepancy has to spare the target the checks
-/// behind it.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_ban_during_parser_discrepancy_stops_the_later_checks() {
-    const ALLOWED: usize = 6;
+/// Server that answers one request per connection, and only 403 after `allowed`
+/// requests. Returns its URL and the number of requests so far.
+async fn start_banning_server(
+    allowed: usize,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -916,7 +916,7 @@ async fn test_ban_during_parser_discrepancy_stops_the_later_checks() {
             let number = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             tokio::spawn(async move {
                 let _ = socket.read(&mut [0u8; 8192]).await;
-                let status = if number > ALLOWED {
+                let status = if number > allowed {
                     "403 Forbidden"
                 } else {
                     "200 OK"
@@ -926,31 +926,45 @@ async fn test_ban_during_parser_discrepancy_stops_the_later_checks() {
             });
         }
     });
+    (url, seen)
+}
 
-    let selected = "parser-discrepancy,cl-0,0-cl";
-    let output = run_smugglex(&["--json", "-t", "2", "-c", selected, &url]).await;
-    let report = json_report(&output);
-    let checks = report["results"][0]["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 3, "{checks:?}");
-    let parser = find_check(checks, "parser-discrepancy");
-    assert!(
-        parser["diagnostics"]
-            .as_array()
-            .unwrap()
-            .contains(&"blocked_or_rate_limited".into()),
-        "{parser}"
-    );
-    for name in ["cl-0", "0-cl"] {
-        assert_eq!(
-            find_check(checks, name)["diagnostics"][0],
-            "skipped:blocked_or_rate_limited"
+/// A ban that starts during one of the opt-in checks has to spare the target the
+/// checks behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ban_during_an_opt_in_check_stops_the_later_ones() {
+    for (allowed, selected) in [
+        // In the middle of the first header.
+        (6, ["parser-discrepancy", "cl-0", "0-cl"].as_slice()),
+        // Right after the baseline.
+        (1, ["cl-0", "0-cl"].as_slice()),
+    ] {
+        let (url, seen) = start_banning_server(allowed).await;
+        let list = selected.join(",");
+        let output = run_smugglex(&["--json", "-t", "2", "-c", &list, &url]).await;
+        let report = json_report(&output);
+        let checks = report["results"][0]["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), selected.len(), "{checks:?}");
+        let banned = find_check(checks, selected[0]);
+        assert!(
+            banned["diagnostics"]
+                .as_array()
+                .unwrap()
+                .contains(&"blocked_or_rate_limited".into()),
+            "{banned}"
         );
+        for name in &selected[1..] {
+            assert_eq!(
+                find_check(checks, name)["diagnostics"][0],
+                "skipped:blocked_or_rate_limited"
+            );
+        }
+        let after = seen.load(std::sync::atomic::Ordering::SeqCst) - allowed;
+        assert!(after <= 6, "{after} requests after the ban: {list}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let warning = format!("during {} it stopped answering", selected[0]);
+        assert!(stderr.contains(&warning), "{stderr}");
     }
-    // The rest of the first header's techniques and two checks of the ordinary answer.
-    let after = seen.load(std::sync::atomic::Ordering::SeqCst) - ALLOWED;
-    assert!(after <= 6, "{after} requests after the ban");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("during parser-discrepancy"), "{stderr}");
 }
 
 /// The framing audit of a thorough parser-discrepancy check compares with a control

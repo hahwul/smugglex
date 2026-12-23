@@ -613,12 +613,14 @@ fn collect_url_lines(lines: impl Iterator<Item = io::Result<String>>) -> Result<
     Ok(urls)
 }
 
-/// Tell the user that `check_name` found the target blocking the scan.
-fn warn_blocked(target: &str, check_name: &str, reason: &str) {
+/// Tell the user that `check_name` found the target blocking the scan. `answer`:
+/// what the target says to an ordinary request now, if known.
+fn warn_blocked(target: &str, check_name: &str, answer: Option<&str>) {
+    let now = answer.map_or_else(String::new, |answer| format!(" (now: {answer})"));
     log(
         LogLevel::Warning,
         &format!(
-            "{target} blocks or rate limits the scan: during {check_name} it stopped answering ordinary requests as before (now: {reason}). Skipping the remaining checks; try again later, with --delay"
+            "{target} blocks or rate limits the scan: during {check_name} it stopped answering ordinary requests as before{now}. Skipping the remaining checks; try again later, with --delay"
         ),
     );
 }
@@ -983,12 +985,12 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
             }
         }
         if let Some(reason) = session.block_reason() {
-            warn_blocked(display_target, check_name, reason);
+            warn_blocked(display_target, check_name, Some(reason));
         }
     }
 
-    // cl-0, 0-cl and h2-downgrade cannot find out that the target is blocking the
-    // scan, so what the checks before them have learned decides.
+    // From here on, only parser-discrepancy and cl-0 can still find out that the
+    // target is blocking the scan.
     let mut blocked = session.is_blocked();
     if blocked && !(cli.exit_first && found_vulnerability) {
         let unsent = [
@@ -1052,7 +1054,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         }
         pb.inc(1);
         if let Some(reason) = session.block_reason() {
-            warn_blocked(display_target, "parser-discrepancy", reason);
+            warn_blocked(display_target, "parser-discrepancy", Some(reason));
             blocked = true;
             let unsent = [
                 ("cl-0", cl0_selected),
@@ -1096,6 +1098,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                     .iter()
                     .any(|d| d == "cl0_baseline_no_response");
                 found_vulnerability |= result.vulnerable;
+                blocked = result.diagnostics.iter().any(|d| d == BLOCKED);
                 results.push(result);
             }
             Err(error) => {
@@ -1106,6 +1109,14 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
             }
         }
         pb.inc(1);
+        if blocked {
+            warn_blocked(display_target, "cl-0", None);
+            let unsent = [
+                ("0-cl", zero_cl_selected),
+                ("h2-downgrade", h2_downgrade_selected),
+            ];
+            skip_blocked(&unsent, &mut results, &pb);
+        }
     }
 
     if zero_cl_selected && !blocked && !(cli.exit_first && found_vulnerability) {

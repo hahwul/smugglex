@@ -80,8 +80,10 @@ A check without a finding is not always a clean result. The `diagnostics` array 
 | `skipped:header_reactive` | The check did not run because that applies to all its payloads |
 | `target_state_changed` | The target's answers changed during the second-request probe of `cl-te`, with or without a planted byte, or during `parser-discrepancy`. The check is incomplete |
 | `parser_baseline_no_response` | `parser-discrepancy` got no answer to an ordinary request |
+| `cl0_connection_not_reused:<case>` | The server did not answer a second request on the same connection, so `cl-0` could not test this case properly |
+| `cl0_baseline_unstable` | Ordinary requests are answered differently from one time to the next, so `cl-0` stopped |
 
-The `h2c` and `parser-discrepancy` checks have more diagnostics of their own, see [H2C](/checks/h2c/#diagnostics) and [Parser Discrepancy](/checks/parser-discrepancy/#diagnostics).
+The pages of the [checks](/checks/) list the diagnostics that only one check uses.
 
 A skipped check has the `normal_status` value `SKIPPED`.
 

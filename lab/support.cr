@@ -145,6 +145,15 @@ module Lab
       end
     end
 
+    # Next request head. Blank lines in front of it are skipped (RFC 9112
+    # section 2.2).
+    def head : Bytes
+      while @buffer.size < 2 || @buffer[0, 2] == "\r\n".to_slice
+        @buffer.size < 2 ? fill : take(2)
+      end
+      self.until("\r\n\r\n")
+    end
+
     def take(count : Int32) : Bytes
       while @buffer.size < count
         fill
