@@ -50,6 +50,7 @@ smugglex is Rust-powered HTTP Request Smuggling Scanner. It's designed for secur
 
 8. **src/desync.rs** and **src/parser.rs** - Same-connection CL.0/0.CL probes and differential parser checks
    - `parser/headers.rs`: masked-header comparison (V-H / H-V), needs no timeouts
+   - `desync/zero_cl.rs`: the 0.CL check, looks for back-ends that answer before they read the body
 
 9. **src/raw_request.rs** - Parsing captured request templates
 

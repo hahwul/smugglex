@@ -14,7 +14,7 @@ smugglex includes 10 checks for HTTP request smuggling. They look for difference
 | [H2](/checks/h2/) | HTTP/2 syntax in HTTP/1.1 requests; only when named or with `--thorough` |
 | [CL-Edge](/checks/cl-edge/) | Content-Length edge cases |
 | [CL.0](/checks/cl-0/) | Opt-in same-connection CL.0 response-queue probe |
-| [0.CL](/checks/0-cl/) | Opt-in Expect/body-pause 0.CL response-queue probe |
+| [0.CL](/checks/0-cl/) | Opt-in probe for back-ends that answer early and take the body from the next request |
 | [Parser Discrepancy](/checks/parser-discrepancy/) | Opt-in search for headers that one of two servers reads and the other misses |
 | `h2-downgrade` | Real HTTP/2 (ALPN `h2`) H2.CL / H2.TE downgrade — HTTPS targets only |
 
@@ -48,4 +48,4 @@ The opt-in `parser-discrepancy` check compares answers to masked headers and doe
 
 The opt-in `cl-0` check uses a different signal: it sends a setup request and a normal follow-up over the same connection, verifies the control sequence against a fresh baseline, and requires the response-queue shift to reproduce.
 
-The opt-in `0-cl` check uses an `Expect: 100-continue` two-phase exchange and rejects deadlock-only results; it requires an early response plus a reproducible post-body queue change.
+The opt-in `0-cl` check holds back a request body. If the server answers without it, the check sends the body and a normal request, and looks for a back-end that takes the body from the start of that request. A deadlock alone is no finding. See [0.CL](/checks/0-cl/).

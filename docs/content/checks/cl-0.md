@@ -37,8 +37,6 @@ In the second case, there is no other server to desync. The server still breaks 
 
 With an unusual `Content-Length` spelling, only the first case is a finding. A server that does not know the spelling is right to see a second request.
 
-After a finding, `0-cl` is skipped. Its probes contain a complete request and would leave a surplus response behind on such a target.
-
 ## Detection Signals
 
 | Signal | Meaning |

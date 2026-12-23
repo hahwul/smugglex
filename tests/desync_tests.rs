@@ -1,10 +1,10 @@
-//! Tests of the `cl-0` check against servers on local sockets that frame every
+//! Tests of the `cl-0` and `0-cl` checks against servers on local sockets that frame every
 //! request themselves. The chains share one connection to their back-end among
 //! all clients, so a check that leaves something behind there harms the next one.
 
 use futures::future::join_all;
 use indicatif::ProgressBar;
-use smugglex::desync::{ConnectionDesyncParams, run_cl0_check};
+use smugglex::desync::{ConnectionDesyncParams, run_cl0_check, run_zero_cl_check};
 use smugglex::model::{CheckResult, Confidence};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,8 @@ enum Bodies {
     Ignored,
     /// None in a GET request.
     IgnoredInGet,
+    /// None in a request with an `Expect` header.
+    IgnoredWithExpect,
 }
 
 /// How the application behind all servers answers.
@@ -53,6 +55,11 @@ struct Config {
     front: Bodies,
     /// `None` for a single server.
     back: Option<Bodies>,
+    /// The server with the application answers a request as soon as it has the
+    /// head, and reads the body afterwards.
+    answers_early: bool,
+    /// How long the front waits for the back-end before it answers with 504.
+    gateway_limit: Duration,
     site: Site,
     /// The front answers a blank line in front of a request with 400.
     rejects_blank_lines: bool,
@@ -69,6 +76,8 @@ struct Config {
 const SINGLE: Config = Config {
     front: Bodies::Plain,
     back: None,
+    answers_early: false,
+    gateway_limit: Duration::from_secs(20),
     site: Site::Ordinary,
     rejects_blank_lines: false,
     closes: false,
@@ -79,6 +88,13 @@ const SINGLE: Config = Config {
 
 const CHAIN: Config = Config {
     back: Some(Bodies::Ignored),
+    ..SINGLE
+};
+
+/// Only the back-end knows `Content-Length : N`, and it does not wait for the body.
+const ZERO_CL_CHAIN: Config = Config {
+    back: Some(Bodies::SpaceBeforeColon),
+    answers_early: true,
     ..SINGLE
 };
 
@@ -132,7 +148,10 @@ impl Connection {
 }
 
 fn body_length(head: &str, rule: Bodies) -> usize {
-    if rule == Bodies::Ignored || (rule == Bodies::IgnoredInGet && head.starts_with("GET ")) {
+    if rule == Bodies::Ignored
+        || (rule == Bodies::IgnoredInGet && head.starts_with("GET "))
+        || (rule == Bodies::IgnoredWithExpect && head.contains("\r\nExpect: "))
+    {
         return 0;
     }
     head.split("\r\n")
@@ -153,8 +172,11 @@ fn response(status: &str, path: &str, page: &str) -> String {
 }
 
 fn application(head: &str, site: Site) -> String {
-    let mut words = head.split(' ');
+    let mut words = head.lines().next().unwrap().split(' ');
     let (method, path) = (words.next().unwrap(), words.next().unwrap());
+    if words.next().is_none() {
+        return response("400 Bad Request", "?", "bad");
+    }
     if head.matches("\r\nHost: ").count() != 1 {
         return response("400 Bad Request", path, "bad");
     }
@@ -174,8 +196,8 @@ struct Target {
     connections: AtomicUsize,
     /// Heads of all requests that the front recognized.
     requests: Mutex<Vec<String>>,
-    /// The one connection to the back-end.
-    upstream: futures::lock::Mutex<Option<Connection>>,
+    /// The idle connection to the back-end, if there is one.
+    upstream: Mutex<Option<Connection>>,
 }
 
 impl Target {
@@ -188,12 +210,12 @@ impl Target {
             back_port: back.local_addr().unwrap().port(),
             connections: AtomicUsize::new(0),
             requests: Mutex::default(),
-            upstream: futures::lock::Mutex::default(),
+            upstream: Mutex::default(),
         });
         if let Some(bodies) = config.back {
             tokio::spawn(async move {
                 while let Ok((stream, _)) = back.accept().await {
-                    tokio::spawn(serve_back(Connection::new(stream), bodies, config.site));
+                    tokio::spawn(serve_back(Connection::new(stream), bodies, config));
                 }
             });
         }
@@ -218,7 +240,9 @@ impl Target {
                 requests.push(head.clone());
                 requests.len() - 1
             };
-            let body = client.take(body_length(&head, config.front)).await?;
+            let length = body_length(&head, config.front);
+            let early = config.answers_early && config.back.is_none();
+            let body = client.take(if early { 0 } else { length }).await?;
             let filtered = config.filters_bodies && body.contains("HTTP/1.1");
             let away = response("404 Not Found", "?", "elsewhere");
             let blank = blank && config.rejects_blank_lines;
@@ -235,6 +259,9 @@ impl Target {
             };
             poisoned |= filtered;
             client.stream.write_all(answer.as_bytes()).await.ok()?;
+            if early {
+                client.take(length).await?;
+            }
             let error = !answer.starts_with("HTTP/1.1 2");
             if config.closes
                 || blank
@@ -248,24 +275,27 @@ impl Target {
 
     async fn forward(&self, request: String) -> String {
         let request = request.replace("Connection: close\r\n", "");
-        let mut upstream = self.upstream.lock().await;
         loop {
-            let mut connection = match upstream.take() {
+            let idle = self.upstream.lock().unwrap().take();
+            let mut connection = match idle {
                 Some(connection) => connection,
                 None => {
                     let stream = TcpStream::connect(("127.0.0.1", self.back_port)).await;
                     Connection::new(stream.unwrap())
                 }
             };
-            if connection
-                .stream
-                .write_all(request.as_bytes())
-                .await
-                .is_ok()
-                && let Some(answer) = connection.message().await
-            {
-                *upstream = Some(connection);
-                return answer;
+            let exchange = async {
+                let sent = connection.stream.write_all(request.as_bytes()).await;
+                sent.ok()?;
+                connection.message().await
+            };
+            match tokio::time::timeout(self.config.gateway_limit, exchange).await {
+                Ok(Some(answer)) => {
+                    *self.upstream.lock().unwrap() = Some(connection);
+                    return answer;
+                }
+                Ok(None) => {}
+                Err(_) => return response("504 Gateway Timeout", "?", "late"),
             }
         }
     }
@@ -276,8 +306,28 @@ impl Target {
 
     async fn check_with(&self, adjust: impl FnOnce(&mut ConnectionDesyncParams)) -> CheckResult {
         let pb = ProgressBar::hidden();
+        run_cl0_check(self.params(&pb, adjust)).await.unwrap()
+    }
+
+    async fn check_zero_cl(&self) -> CheckResult {
+        self.check_zero_cl_with(|_| {}).await
+    }
+
+    async fn check_zero_cl_with(
+        &self,
+        adjust: impl FnOnce(&mut ConnectionDesyncParams),
+    ) -> CheckResult {
+        let pb = ProgressBar::hidden();
+        run_zero_cl_check(self.params(&pb, adjust)).await.unwrap()
+    }
+
+    fn params<'a>(
+        &self,
+        pb: &'a ProgressBar,
+        adjust: impl FnOnce(&mut ConnectionDesyncParams),
+    ) -> ConnectionDesyncParams<'a> {
         let mut params = ConnectionDesyncParams {
-            pb: &pb,
+            pb,
             host: "127.0.0.1",
             port: self.port,
             authority: "vhost.test",
@@ -294,7 +344,7 @@ impl Target {
             total_checks: 1,
         };
         adjust(&mut params);
-        run_cl0_check(params).await.unwrap()
+        params
     }
 
     fn requests(&self) -> Vec<String> {
@@ -318,13 +368,19 @@ impl Target {
     }
 }
 
-async fn serve_back(mut front: Connection, bodies: Bodies, site: Site) -> Option<()> {
+async fn serve_back(mut front: Connection, bodies: Bodies, config: Config) -> Option<()> {
     loop {
         let (head, _) = front.head().await?;
-        front.take(body_length(&head, bodies)).await?;
-        let answer = application(&head, site);
+        let length = body_length(&head, bodies);
+        if !config.answers_early {
+            front.take(length).await?;
+        }
+        let answer = application(&head, config.site);
         front.stream.write_all(answer.as_bytes()).await.ok()?;
-        if head.matches("\r\nHost: ").count() != 1 {
+        if config.answers_early {
+            front.take(length).await?;
+        }
+        if head.matches("\r\nHost: ").count() != 1 || head.starts_with('/') {
             return None; // as most servers do after a malformed request
         }
     }
@@ -562,15 +618,14 @@ async fn filter_that_reacts_to_the_body_is_clean() {
     assert!(result.diagnostics.contains(&differs), "{result:?}");
 }
 
-/// The probes of 0-cl have a complete request in their body, which would leave a
-/// surplus answer behind on a target like this.
+/// Neither check leaves a surplus answer behind, so they can follow each other.
 #[tokio::test(flavor = "multi_thread")]
-async fn finding_withholds_the_zero_cl_probes() {
+async fn zero_cl_can_follow_a_cl0_finding() {
     let target = Target::start(CHAIN).await;
     let url = format!("http://127.0.0.1:{}/page", target.port);
     let scan = tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_smugglex"))
-            .args(["--json", "-t", "2", "--thorough", "-c", "cl-0,0-cl", &url])
+            .args(["--json", "-t", "2", "-c", "cl-0,0-cl", &url])
             .output()
             .unwrap()
     });
@@ -580,6 +635,224 @@ async fn finding_withholds_the_zero_cl_probes() {
     assert_eq!(checks.len(), 2, "{checks:?}");
     assert_eq!(checks[0]["vulnerable"], true);
     assert_eq!(checks[1]["check_type"], "0-cl");
-    assert_eq!(checks[1]["diagnostics"][0], "skipped:cl_0_confirmed");
+    assert_eq!(checks[1]["normal_status"], "HTTP/1.1 200 OK");
+    assert_eq!(checks[1]["vulnerable"], false);
     target.assert_others_unharmed().await;
+}
+
+#[tokio::test]
+async fn zero_cl_chain_is_a_high_confidence_finding() {
+    let chains = [
+        (Bodies::IgnoredInGet, Bodies::Plain, 0),
+        (Bodies::IgnoredWithExpect, Bodies::Plain, 1),
+        (Bodies::Plain, Bodies::SpaceBeforeColon, 2),
+    ];
+    let configs = chains.into_iter().flat_map(|(front, back, index)| {
+        [Site::Ordinary, Site::OnePage].map(|site| {
+            let back = Some(back);
+            let config = Config {
+                front,
+                back,
+                site,
+                ..ZERO_CL_CHAIN
+            };
+            (config, index)
+        })
+    });
+    join_all(configs.map(|(config, index)| async move {
+        let target = Target::start(config).await;
+        let result = target.check_zero_cl().await;
+        let signals = ["early_response_before_body", "same_connection_followup"];
+        assert_finding(&result, Confidence::High, &signals);
+        assert_eq!(result.payload_index, Some(index), "{config:?}");
+        let status = result.attack_status.as_deref();
+        assert_eq!(status, Some("HTTP/1.1 400 Bad Request"));
+        target.assert_others_unharmed().await;
+    }))
+    .await;
+}
+
+/// The back-end still waits for the body when the scanner's connection is gone,
+/// so the follow-up has to arrive on another one.
+#[tokio::test]
+async fn zero_cl_chain_behind_a_front_that_hangs_up_is_found_and_cleaned_up() {
+    let target = Target::start(Config {
+        closes: true,
+        ..ZERO_CL_CHAIN
+    })
+    .await;
+    let result = target.check_zero_cl().await;
+    assert_finding(&result, Confidence::High, &["separate_connection_followup"]);
+    target.assert_others_unharmed().await;
+}
+
+/// Both servers wait for each other. That alone is no proof.
+#[tokio::test]
+async fn zero_cl_deadlock_is_only_a_diagnostic() {
+    let target = Target::start(Config {
+        answers_early: false,
+        ..ZERO_CL_CHAIN
+    })
+    .await;
+    let result = target.check_zero_cl().await;
+    assert_clean(
+        &result,
+        &[
+            "zero_cl_no_early_response:get",
+            "zero_cl_no_early_response:expect",
+            "zero_cl_setup_unanswered:space-before-colon",
+            "zero_cl_no_early_response:obfuscated-expect",
+        ],
+    );
+    target.assert_others_unharmed().await;
+}
+
+#[tokio::test]
+async fn zero_cl_costs_a_clean_server_few_requests() {
+    // Without an early answer there is no follow-up. This server does not know
+    // the two odd spellings and sees no body to wait for.
+    let target = Target::start(SINGLE).await;
+    let result = target.check_zero_cl().await;
+    let waited = ["get", "expect", "obfuscated-expect"];
+    let waited = waited.map(|case| format!("zero_cl_no_early_response:{case}"));
+    assert_clean(&result, &waited.each_ref().map(String::as_str));
+    assert_eq!(target.requests().len(), 1 + 5 + 2);
+
+    // Every case is answered early, whether the server knows the length or not.
+    for front in [Bodies::Plain, Bodies::SpaceBeforeColon, Bodies::Ignored] {
+        let target = Target::start(Config {
+            front,
+            answers_early: true,
+            ..SINGLE
+        })
+        .await;
+        let result = target.check_zero_cl().await;
+        assert_clean(&result, &[]);
+        let requests = target.requests();
+        assert_eq!(requests.len(), 1 + 5 * 2, "{requests:#?}");
+        for request in requests {
+            let line = request.lines().next().unwrap();
+            assert!(["GET /page HTTP/1.1", "POST /page HTTP/1.1"].contains(&line));
+        }
+    }
+}
+
+#[tokio::test]
+async fn zero_cl_leaves_chains_that_agree_or_ignore_bodies_alone() {
+    for (front, back) in [
+        (Bodies::Plain, Bodies::Plain),
+        (Bodies::Plain, Bodies::Ignored),
+        (Bodies::SpaceBeforeColon, Bodies::SpaceBeforeColon),
+        (Bodies::SpaceBeforeColon, Bodies::Plain),
+    ] {
+        for answers_early in [false, true] {
+            let target = Target::start(Config {
+                front,
+                back: Some(back),
+                answers_early,
+                ..SINGLE
+            })
+            .await;
+            let result = target.check_zero_cl().await;
+            assert!(!result.vulnerable, "{front:?}, {back:?}: {result:?}");
+            target.assert_others_unharmed().await;
+        }
+    }
+}
+
+/// These servers treat the follow-up of an attack and of a control alike.
+#[tokio::test]
+async fn zero_cl_is_not_fooled_by_servers_that_dislike_blank_lines_or_hang_up() {
+    let early = Config {
+        answers_early: true,
+        ..SINGLE
+    };
+    let rejects = Config {
+        front: Bodies::Ignored,
+        rejects_blank_lines: true,
+        ..early
+    };
+    let target = Target::start(rejects).await;
+    let result = target.check_zero_cl().await;
+    assert_clean(&result, &["zero_cl_blank_lines_rejected"]);
+    // Once is enough to know, the other cases would fare the same.
+    let requests = target.requests().len();
+    assert!(requests <= 6, "{requests} requests");
+
+    let closes = Config {
+        front: Bodies::Ignored,
+        closes: true,
+        ..early
+    };
+    let target = Target::start(closes).await;
+    let result = target.check_zero_cl().await;
+    assert!(!result.vulnerable, "{result:?}");
+    let untested = "zero_cl_connection_not_reused:get".to_string();
+    assert!(result.diagnostics.contains(&untested), "{result:?}");
+}
+
+#[tokio::test]
+async fn zero_cl_says_when_the_route_hides_a_finding() {
+    let site = Site::BadRequests;
+    let target = Target::start(Config {
+        site,
+        ..ZERO_CL_CHAIN
+    })
+    .await;
+    let result = target.check_zero_cl().await;
+    assert_clean(
+        &result,
+        &[
+            "zero_cl_baseline_is_400",
+            "zero_cl_no_early_response:get",
+            "zero_cl_no_early_response:expect",
+            "zero_cl_no_early_response:obfuscated-expect",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn zero_cl_on_servers_that_take_turns_or_ban_is_clean() {
+    let turns = (2..=6).flat_map(|n| [Unrest::OddConnection(n), Unrest::OddRequest(n)]);
+    let bans = (1..=10)
+        .flat_map(|n| ["403 Forbidden", "404 Not Found"].map(|status| Unrest::BanAfter(n, status)));
+    join_all(turns.chain(bans).map(|unrest| async move {
+        let target = Target::start(Config {
+            answers_early: true,
+            unrest,
+            ..SINGLE
+        })
+        .await;
+        let result = target.check_zero_cl().await;
+        assert!(!result.vulnerable, "{unrest:?}: {result:?}");
+        if let Unrest::BanAfter(limit, status) = unrest {
+            let reason = match status {
+                "403 Forbidden" => "blocked_or_rate_limited",
+                _ => "zero_cl_baseline_unstable",
+            };
+            assert_eq!(result.diagnostics.last().unwrap(), reason, "{unrest:?}");
+            let after = target.requests().len() - limit;
+            assert!(after <= 8, "{after} requests after {unrest:?}");
+        }
+    }))
+    .await;
+}
+
+/// A vulnerable target that bans the scanner before everything is confirmed.
+#[tokio::test]
+async fn zero_cl_ban_before_the_last_control_leaves_no_finding() {
+    let target = Target::start(ZERO_CL_CHAIN).await;
+    assert!(target.check_zero_cl().await.vulnerable);
+    let needed = target.requests().len();
+    join_all((1..=needed).map(|limit| async move {
+        let unrest = Unrest::BanAfter(limit, "404 Not Found");
+        let target = Target::start(Config {
+            unrest,
+            ..ZERO_CL_CHAIN
+        })
+        .await;
+        let result = target.check_zero_cl().await;
+        assert_eq!(result.vulnerable, limit == needed, "{limit}: {result:?}");
+    }))
+    .await;
 }

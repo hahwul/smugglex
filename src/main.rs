@@ -858,8 +858,8 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         cli.checks,
         Some(ref s) if s.split(',').any(|x| x.trim() == "cl-0")
     );
-    // 0.CL needs a two-phase HTTP/1.1 exchange (headers, early-response wait,
-    // then body) and is therefore also opt-in.
+    // 0.CL holds a request body back and can leave a back-end connection waiting
+    // for it, so it is opt-in as well.
     let zero_cl_selected = matches!(
         cli.checks,
         Some(ref s) if s.split(',').any(|x| x.trim() == "0-cl")
@@ -1065,7 +1065,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         }
     }
 
-    let mut cl0_confirmed = false;
     if cl0_selected && !blocked && !(cli.exit_first && found_vulnerability) {
         let current_check = checks_to_run.len() + parser_discrepancy_selected as usize + 1;
         if !cli.verbose && !is_machine() {
@@ -1099,7 +1098,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                     .iter()
                     .any(|d| d == "cl0_baseline_no_response");
                 found_vulnerability |= result.vulnerable;
-                cl0_confirmed = result.vulnerable;
                 blocked = result.diagnostics.iter().any(|d| d == BLOCKED);
                 results.push(result);
             }
@@ -1121,17 +1119,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         }
     }
 
-    // Its probes carry a complete request in their body. A back-end that ignores
-    // bodies would answer that one too, and leave the shared connection one answer
-    // out of step for everybody.
-    let withhold_zero_cl = zero_cl_selected && cl0_confirmed && !cli.exit_first;
-    if withhold_zero_cl {
-        results.push(CheckResult::skipped("0-cl", "cl_0_confirmed"));
-        pb.inc(1);
-    }
-
-    if zero_cl_selected && !withhold_zero_cl && !blocked && !(cli.exit_first && found_vulnerability)
-    {
+    if zero_cl_selected && !blocked && !(cli.exit_first && found_vulnerability) {
         let current_check =
             checks_to_run.len() + parser_discrepancy_selected as usize + cl0_selected as usize + 1;
         if !cli.verbose && !is_machine() {
@@ -1165,6 +1153,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                     .iter()
                     .any(|d| d == "zero_cl_baseline_no_response");
                 found_vulnerability |= result.vulnerable;
+                blocked = result.diagnostics.iter().any(|d| d == BLOCKED);
                 results.push(result);
             }
             Err(error) => {
@@ -1175,6 +1164,11 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
             }
         }
         pb.inc(1);
+        if blocked {
+            warn_blocked(display_target, "0-cl", None);
+            let unsent = [("h2-downgrade", h2_downgrade_selected)];
+            skip_blocked(&unsent, &mut results, &pb);
+        }
     }
 
     // Real HTTP/2 downgrade smuggling (H2.CL / H2.TE) over ALPN h2. Runs after
