@@ -28,6 +28,7 @@ A default scan of a clean target now sends about 120 requests instead of about 4
 - Once `cl-te` or `te-cl` is confirmed, probes that would leave bytes on a shared back-end connection are held back and listed as `skipped:` or `skipped_payloads:` diagnostics (#207).
 - `localhost-access` and `path-fuzz` need a finding other than `parser-discrepancy`, `cl-0` or `0-cl`, because their payloads do not work on those (#208, #209).
 - `cl-te`, `te-cl` and `te-te` findings whose probe got no answer before `--timeout` have medium instead of low confidence if all three control requests were answered. Behind a real proxy that is the usual case (#211).
+- `h2-downgrade` connects through `--proxy` like the other checks. It used to go directly to the target (#178).
 - `--json` also applies to `--help`, startup errors and input errors (#144).
 - Redesigned the docs site and landing page, with fixes for search, mobile navigation and contrast (#194, #195, #196, #197, #198, #199, #206).
 - Removed `openssl` from the runtime Docker image, and updated dependencies and CI actions (#159).
