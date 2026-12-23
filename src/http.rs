@@ -926,6 +926,90 @@ pub async fn pipeline_requests(
     Ok(responses.into_iter().map(bytes_to_string).collect())
 }
 
+/// What came back when a [`KeepAliveConnection`] was read.
+#[derive(Debug)]
+pub(crate) enum Reply {
+    /// One complete final response.
+    Answer(String),
+    /// The peer ended the connection, or broke off in the middle of a response.
+    Closed,
+    /// Nothing complete arrived in time; the connection is still open.
+    Silent,
+}
+
+/// One HTTP/1.1 connection on which the caller decides, answer by answer, what
+/// to send next. [`pipeline_requests`] fits when the requests are known upfront.
+pub(crate) struct KeepAliveConnection {
+    stream: Box<dyn ReadWrite + Unpin + Send>,
+    /// Bytes already read that belong to a later response.
+    carry: Vec<u8>,
+    /// Limit for each single wait.
+    timeout: Duration,
+    verbose: bool,
+}
+
+impl KeepAliveConnection {
+    pub(crate) async fn open(
+        host: &str,
+        port: u16,
+        use_tls: bool,
+        timeout: Duration,
+        verbose: bool,
+    ) -> Result<Self> {
+        let stream = tokio::time::timeout(timeout, get_stream(host, port, use_tls))
+            .await
+            .map_err(|_| SmugglexError::Timeout("request timed out".to_string()))??;
+        Ok(Self {
+            stream,
+            carry: Vec::new(),
+            timeout,
+            verbose,
+        })
+    }
+
+    /// Write `request` in one go and read the next response.
+    pub(crate) async fn ask(&mut self, request: &str) -> Reply {
+        if self.verbose {
+            println!("\n{}", "--- KEEP-ALIVE REQUEST ---".bold().blue());
+            println!("{}", request.cyan());
+        }
+        let write = async {
+            self.stream.write_all(request.as_bytes()).await?;
+            self.stream.flush().await
+        };
+        // A failed write is no reason to stop: the peer may have answered before
+        // it closed, and the read reports the end of the connection otherwise.
+        if tokio::time::timeout(self.timeout, write).await.is_err() {
+            return Reply::Silent;
+        }
+        self.read(
+            is_head_request(request.trim_start().as_bytes()),
+            self.timeout,
+        )
+        .await
+    }
+
+    /// Wait up to `limit` for a response nobody asked for.
+    pub(crate) async fn read_surplus(&mut self, limit: Duration) -> Reply {
+        self.read(false, limit).await
+    }
+
+    async fn read(&mut self, head_request: bool, limit: Duration) -> Reply {
+        let next = async {
+            loop {
+                match read_one_framed_for(&mut *self.stream, &mut self.carry, head_request).await {
+                    Ok(Some(response)) if is_interim_response(&response) => {}
+                    Ok(Some(response)) => return Reply::Answer(bytes_to_string(response)),
+                    Ok(None) | Err(_) => return Reply::Closed,
+                }
+            }
+        };
+        tokio::time::timeout(limit, next)
+            .await
+            .unwrap_or(Reply::Silent)
+    }
+}
+
 /// Result of an Expect-based, two-phase HTTP/1.1 exchange.
 ///
 /// `early_response` is a final (non-1xx) response received after the headers

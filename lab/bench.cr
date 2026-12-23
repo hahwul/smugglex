@@ -1,4 +1,4 @@
-# Regression bench: runs the default smugglex checks against 20 local targets
+# Regression bench: runs the default smugglex checks against 23 local targets
 # and asserts three things per target: which check types are reported, which must
 # not be, and how many connections the scan may open.
 #
@@ -21,13 +21,15 @@ require "./support"
 # ------------------------------- tuning knobs --------------------------------
 
 # Request budgets: the most connections one scan may open. smugglex sends one
-# request per connection, so this is also the request count.
-MAX_CONNS_CLEAN = 110 # nothing to find, or a ban the scan has to notice
-MAX_CONNS_CHAIN =  70 # a finding, which spares the later checks most probes
-MAX_CONNS_STALL =  40 # a WAF that stalls on a header, learned once per scan
-MAX_CONNS_H2    =  10 # one of the HTTP/2 checks alone, over TLS
-MAX_CONNS_PARSE =  25 # parser-discrepancy alone, nothing to find
-MAX_CONNS_SPLIT =  35 # parser-discrepancy alone, a finding it has to confirm
+# request per connection, so this is also the request count. `cl-0` sends two.
+MAX_CONNS_CLEAN     = 110 # nothing to find, or a ban the scan has to notice
+MAX_CONNS_CHAIN     =  70 # a finding, which spares the later checks most probes
+MAX_CONNS_STALL     =  40 # a WAF that stalls on a header, learned once per scan
+MAX_CONNS_H2        =  10 # one of the HTTP/2 checks alone, over TLS
+MAX_CONNS_PARSE     =  25 # `parser-discrepancy` alone, nothing to find
+MAX_CONNS_SPLIT     =  35 # `parser-discrepancy` alone, a finding it has to confirm
+MAX_CONNS_CL0       =  10 # `cl-0` alone with a finding
+MAX_CONNS_CL0_CLEAN =   5 # `cl-0` alone: the baseline and one connection per case
 
 # smugglex `--timeout`. The mocks answer 408/504 after 2 s, just below it.
 SCAN_TIMEOUT = 3
@@ -126,19 +128,23 @@ class Origin < Mock
     reader = Lab::Reader.new(socket, socket)
     first = true
     loop do
-      head = Lab.latin1(reader.until("\r\n\r\n"))
+      head = Lab.latin1(reader.head)
       stats.record(head + Lab.latin1(reader.buffer)) if first
       first = false
       sleep @delay if @delay.positive?
       return if intercept(socket, reader, head)
       begin
-        reader.within(BODY_LIMIT) { reader.take_body(head, @rule) }
+        reader.within(BODY_LIMIT) { take_body(reader, head) }
       rescue IO::TimeoutError
         return reply(socket, "408 Request Timeout", "t")
       end
       reply(socket, *application(head, @page))
       return if closes?(head)
     end
+  end
+
+  private def take_body(reader : Lab::Reader, head : String)
+    reader.take_body(head, @rule)
   end
 
   # Hook for a middlebox in front of the server. Returns true when it dealt with
@@ -362,7 +368,7 @@ class Chain < Mock
     reader = Lab::Reader.new(socket, socket)
     first = true
     loop do
-      head = Lab.latin1(raw_head = reader.until("\r\n\r\n"))
+      head = Lab.latin1(raw_head = reader.head)
       stats.record(head + Lab.latin1(reader.buffer)) if first
       first = false
       begin
@@ -430,12 +436,16 @@ class Chain < Mock
     @upstream = @replies = nil
   end
 
+  private def take_back_body(reader : Lab::Reader, head : String)
+    reader.take_body(head, @back)
+  end
+
   private def back_end(socket : TCPSocket)
     reader = Lab::Reader.new(socket, socket)
     loop do
-      head = Lab.latin1(reader.until("\r\n\r\n"))
+      head = Lab.latin1(reader.head)
       begin
-        reader.within(@back_limit) { reader.take_body(head, @back) }
+        reader.within(@back_limit) { take_back_body(reader, head) }
       rescue IO::TimeoutError
         socket.write(Lab.http_response("bad", "400 Bad Request", "close"))
         return
@@ -527,6 +537,23 @@ class HeaderHop < Mock
       fields << {name.downcase, value.strip}
     end
     fields
+  end
+end
+
+# CL.0: the back-end takes every request for one without a body.
+class BodilessChain < Chain
+  def initialize
+    super(front: :strict, back: :strict)
+  end
+
+  private def take_back_body(reader : Lab::Reader, head : String)
+  end
+end
+
+# A single server with the same mistake. It has no upstream connection to share,
+# so only the client's own connection is out of step.
+class BodilessOrigin < Origin
+  private def take_body(reader : Lab::Reader, head : String)
   end
 end
 
@@ -628,10 +655,10 @@ end
 # `expected`: check types that must be reported. `forbidden`: check types that
 # must not be; a target that expects nothing forbids everything. Any other
 # finding is shown but not judged, since one desync is often visible to several
-# checks. `notes`: diagnostics that must be in the report. `only`: run just this
-# check. `tls`: scan https, without verifying the certificate. `known_gap`: why
-# the target is allowed to miss its expectations; it is then listed as GAP
-# instead of FAIL.
+# checks. `notes`: diagnostics that must be in the report. `signals`: detection
+# signals that must be. `only`: run just this check. `tls`: scan `https`.
+# `known_gap`: why the target is allowed to miss its expectations; it is then
+# listed as GAP instead of FAIL.
 record Target,
   name : String,
   mock : Mock,
@@ -639,6 +666,7 @@ record Target,
   expected : Array(String) = [] of String,
   forbidden : Array(String) = [] of String,
   notes : Array(String) = [] of String,
+  signals : Array(String) = [] of String,
   only : String? = nil,
   tls : Bool = false,
   known_gap : String? = nil do
@@ -671,6 +699,7 @@ def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
     Target.new("header_strict", HeaderHop.new("app", :rejected), MAX_CONNS_PARSE, only: "parser-discrepancy",
       notes: ["technique_rejected:space-before-colon=400"]),
     Target.new("header_lenient", HeaderHop.new("app", :visible), MAX_CONNS_PARSE, only: "parser-discrepancy"),
+    Target.new("cl0_clean", Origin.new, MAX_CONNS_CL0_CLEAN, only: "cl-0"),
     # --- vulnerable ---
     Target.new("h2c_tunnel", H2cFront.new, MAX_CONNS_CLEAN, expected: ["h2c"],
       forbidden: ["cl-te", "te-cl", "te-te", "cl-edge"]),
@@ -693,6 +722,10 @@ def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
       expected: ["parser-discrepancy"], only: "parser-discrepancy"),
     Target.new("header_vh", HeaderHop.new("edge", :visible, HeaderHop.new("app", :hidden)), MAX_CONNS_SPLIT,
       expected: ["parser-discrepancy"], only: "parser-discrepancy"),
+    Target.new("cl0_chain", BodilessChain.new, MAX_CONNS_CL0, expected: ["cl-0"], only: "cl-0",
+      signals: ["cl0_parsed_by_back_end"]),
+    Target.new("cl0_single", BodilessOrigin.new, MAX_CONNS_CL0, expected: ["cl-0"], only: "cl-0",
+      signals: ["cl0_parsed_by_front_end"]),
   ]
 end
 
@@ -714,6 +747,8 @@ record Result, target : Target, scan : Lab::Scan, connections : Int32, unique : 
     list.concat(wrong.map { |type| "wrongly reported #{type}" })
     noted = scan.checks.flat_map { |check| Lab.strings(check, "diagnostics") }
     list.concat((target.notes - noted).map { |note| "no note #{note}" })
+    signals = scan.vulnerable.flat_map { |check| Lab.strings(check, "detection_signals") }
+    list.concat((target.signals - signals).map { |signal| "no signal #{signal}" })
     if connections > target.max_connections
       list << "#{connections} connections, limit #{target.max_connections}"
     end
