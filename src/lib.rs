@@ -3,6 +3,7 @@ pub mod desync;
 pub mod error;
 pub mod exploit;
 pub mod fingerprint;
+pub mod h2c;
 pub mod http;
 pub mod http2;
 pub mod model;

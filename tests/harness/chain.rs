@@ -15,6 +15,7 @@ pub enum Framing {
     TransferEncoding,
 }
 
+/// A healthy single-framing target unless told otherwise.
 #[derive(Clone, Copy)]
 pub struct ChainConfig {
     pub front: Framing,
@@ -26,8 +27,41 @@ pub struct ChainConfig {
     /// Answer every request with 403 once this many requests carried a
     /// Transfer-Encoding header.
     pub ban_after: Option<usize>,
+    /// Leave banned requests without an answer instead.
+    pub silent_ban: bool,
     /// Extra time the back-end spends on every request that has a body.
     pub body_delay: Option<Duration>,
+    /// Extra time every request takes once this many have been received.
+    pub slow_after: Option<(usize, Duration)>,
+    /// What a WAF in front of the chain does with every request that carries a
+    /// Transfer-Encoding header, however it is spelled.
+    pub te_waf: Option<TeWaf>,
+    /// Answer 401 to requests without this header line.
+    pub required_header: Option<&'static str>,
+}
+
+// Not every test binary that includes this module needs both.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub enum TeWaf {
+    Refuse,
+    Stall(Duration),
+}
+
+impl Default for ChainConfig {
+    fn default() -> Self {
+        Self {
+            front: Framing::ContentLength,
+            back: Framing::ContentLength,
+            body_timeout: None,
+            ban_after: None,
+            silent_ban: false,
+            body_delay: None,
+            slow_after: None,
+            te_waf: None,
+            required_header: None,
+        }
+    }
 }
 
 pub struct MockChain {
@@ -53,12 +87,21 @@ impl MockChain {
                     let mut buf = vec![0u8; 8192];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let request = buf[..n].to_vec();
-                    let te_seen = {
+                    let (seen, te_seen) = {
                         let mut log = log.lock().unwrap();
                         log.push(request.clone());
-                        log.iter().filter(|r| has_te(r)).count()
+                        (log.len(), log.iter().filter(|r| has_te(r)).count())
                     };
-                    let status = if config.ban_after.is_some_and(|limit| te_seen > limit) {
+                    if let Some((_, delay)) = config.slow_after.filter(|(limit, _)| seen > *limit) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let banned = config.ban_after.is_some_and(|limit| te_seen > limit);
+                    if banned && config.silent_ban {
+                        // Hold the connection until the client gives up.
+                        let _ = socket.read(&mut buf).await;
+                        return;
+                    }
+                    let status = if banned {
                         "403 Forbidden"
                     } else {
                         answer(&config, &request, &poisoned).await
@@ -94,6 +137,23 @@ impl Drop for MockChain {
 }
 
 async fn answer(config: &ChainConfig, request: &[u8], poisoned: &AtomicBool) -> &'static str {
+    let text = String::from_utf8_lossy(request);
+    if text.to_ascii_lowercase().contains("transfer-encoding") {
+        match config.te_waf {
+            Some(TeWaf::Refuse) => return "403 Forbidden",
+            Some(TeWaf::Stall(delay)) => {
+                tokio::time::sleep(delay).await;
+                return "200 OK";
+            }
+            None => {}
+        }
+    }
+    if config
+        .required_header
+        .is_some_and(|line| !text.contains(&format!("\r\n{line}\r\n")))
+    {
+        return "401 Unauthorized";
+    }
     if poisoned.swap(false, Ordering::SeqCst) {
         return "405 Method Not Allowed";
     }

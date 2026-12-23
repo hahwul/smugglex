@@ -6,6 +6,7 @@
 //! - suggest_checks ordering for each proxy type
 //! - Integration tests with mock servers
 
+use smugglex::cli::DEFAULT_CHECKS;
 use smugglex::fingerprint::{FingerprintResult, ProxyType, fingerprint_target, suggest_checks};
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -149,7 +150,7 @@ fn test_suggest_checks_cloudflare_runs_te_te_right_after_cl_te() {
 }
 
 #[test]
-fn test_suggest_checks_returns_all_checks() {
+fn test_suggest_checks_returns_the_default_checks() {
     let fp = FingerprintResult {
         detected_proxy: ProxyType::Unknown("test".to_string()),
         server_header: None,
@@ -157,12 +158,10 @@ fn test_suggest_checks_returns_all_checks() {
         powered_by: None,
         raw_headers: HashMap::new(),
     };
-    let checks = suggest_checks(&fp);
-    assert_eq!(checks.len(), 6);
-    assert!(checks.contains(&"cl-te"));
-    assert!(checks.contains(&"te-cl"));
-    assert!(checks.contains(&"te-te"));
-    assert!(checks.contains(&"h2c"));
-    assert!(checks.contains(&"h2"));
-    assert!(checks.contains(&"cl-edge"));
+    // The default set and nothing else: `h2` only runs when it is asked for.
+    let mut checks = suggest_checks(&fp);
+    checks.sort_unstable();
+    let mut defaults = DEFAULT_CHECKS;
+    defaults.sort_unstable();
+    assert_eq!(checks, defaults);
 }

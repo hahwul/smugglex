@@ -24,6 +24,15 @@ pub const KNOWN_CHECK_NAMES: [&str; 10] = [
     "h2-downgrade",
 ];
 
+/// Checks a scan runs when `--checks` names none, in this order unless a
+/// fingerprint suggests another. `h2-downgrade` joins them on https targets.
+pub const DEFAULT_CHECKS: [&str; 5] = ["cl-te", "te-cl", "te-te", "h2c", "cl-edge"];
+
+/// Checks that `--thorough` adds to the default set. `h2` sends HTTP/2 syntax as
+/// text in HTTP/1.1 requests, which rarely finds anything; `h2-downgrade` speaks
+/// the real protocol.
+pub const THOROUGH_CHECKS: [&str; 1] = ["h2"];
+
 /// Every exploit mode smugglex understands. Used to reject a typo before a
 /// scan starts instead of silently skipping the requested post-scan action.
 pub const KNOWN_EXPLOIT_NAMES: [&str; 5] = [
@@ -227,7 +236,9 @@ pub struct Cli {
     pub verbose: bool,
 
     /// Specify which checks to run (comma-separated: cl-te,te-cl,te-te,h2c,h2,cl-edge,cl-0,0-cl,parser-discrepancy,h2-downgrade).
+    /// h2c follows an accepted Upgrade: h2c into the HTTP/2 connection behind it.
     /// h2-downgrade speaks real HTTP/2 (ALPN h2) to detect H2.CL/H2.TE and runs only on https targets.
+    /// h2 sends HTTP/2 syntax as HTTP/1.1 text and runs only when named or with --thorough.
     /// cl-0 performs a same-connection response-queue probe and is opt-in because it is stateful.
     /// 0-cl uses an Expect/body pause probe and is opt-in because it is stateful.
     /// parser-discrepancy performs a focused control-vs-probe response comparison and is opt-in.
@@ -331,7 +342,8 @@ pub struct Cli {
     #[arg(help_heading = "REQUEST", short = 'x', long = "proxy")]
     pub proxy: Option<String>,
 
-    /// Send the full payload corpus instead of the core technique set
+    /// Send the full payload corpus instead of the core technique set, add the h2
+    /// check, and keep testing a direction that is already confirmed
     #[arg(help_heading = "DETECT", long = "thorough", action = clap::ArgAction::SetTrue)]
     pub thorough: bool,
 

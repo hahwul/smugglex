@@ -16,13 +16,13 @@ description = "smugglex command-line options and defaults"
 |--------|---------|-------------|
 | `-m, --method` | POST | HTTP method |
 | `-t, --timeout` | 10 | Socket timeout in seconds |
-| `-H, --header` | | Custom header (repeatable) |
+| `-H, --header` | | Custom header (repeatable), also sent with baseline and follow-up requests |
 | `--vhost` | | Virtual host for Host header |
 | `--raw-request` | | Read a raw HTTP request from a file and use it as the request template |
 | `--raw-request-proto` | https | Scheme for `--raw-request` when the request line is origin-form (`http` or `https`) |
 | `--cookies` | | Fetch and append cookies from the initial request |
 | `-d, --delay` | 0 | Delay between requests in milliseconds |
-| `-j, --concurrency` | 1 | Number of URLs to scan concurrently |
+| `-j, --concurrency` | 1 | Number of URLs to scan concurrently. The next URL starts as soon as one finishes; the report keeps the input order |
 | `-x, --proxy` | | HTTP or HTTPS proxy URL for CONNECT tunneling, e.g. `http://127.0.0.1:8080` (SOCKS is not supported) |
 
 ## Detection
@@ -34,17 +34,19 @@ description = "smugglex command-line options and defaults"
 | `--fingerprint` | | Enable proxy fingerprinting |
 | `--fuzz` | | Enable mutation-based fuzzing |
 | `--fuzz-seed` | 42 | Mutation seed for reproducibility |
-| `--thorough` | | Send the full payload corpus instead of the core technique set |
+| `--thorough` | | Send the full payload corpus instead of the core technique set, add the `h2` check, and keep testing a direction that is already confirmed |
 | `--max-payloads` | | Maximum payloads to test per check type |
-| `--baseline-count` | 3 | Number of baseline requests for timing measurement |
+| `--baseline-count` | 3 | Number of baseline requests for timing measurement, sent once per target and shared by its checks |
 
 Available checks: `cl-te`, `te-cl`, `te-te`, `h2c`, `h2`, `cl-edge`, `cl-0`, `0-cl`, `parser-discrepancy`, `h2-downgrade`
 
-With no `--checks`, smugglex runs the default set — `cl-te`, `te-cl`, `te-te`, `h2c`, `h2`, `cl-edge` (plus `h2-downgrade` on `https` targets). The stateful/differential checks (`cl-0`, `0-cl`, `parser-discrepancy`) are opt-in and run only when named explicitly.
+With no `--checks`, smugglex runs the default set: `cl-te`, `te-cl`, `te-te`, `h2c`, `cl-edge` (plus `h2-downgrade` on `https` targets). `h2` runs only when named or with `--thorough`. The stateful/differential checks (`cl-0`, `0-cl`, `parser-discrepancy`) are opt-in and run only when named explicitly.
 
-By default, `cl-te`, `te-cl` and `te-te` send a core set with one technique per distinct parser behavior. `--thorough` sends every known variation, almost five times as many payloads for these checks. The other checks always send all their payloads. `--fuzz` and `--max-payloads` apply to whichever set is active. `te-te` tests the CL.TE direction before the TE.CL direction, so a low `--max-payloads` can leave the second direction untested.
+By default, `cl-te`, `te-cl` and `te-te` send a core set with one technique per distinct parser behavior. `--thorough` sends every known variation, almost five times as many payloads for these checks. It also adds four upgrade variants to `h2c`. The other checks always send all their payloads. `--fuzz` and `--max-payloads` apply to whichever set is active. `te-te` tests the CL.TE direction before the TE.CL direction, so a low `--max-payloads` can leave the second direction untested.
 
-`cl-te` always runs first, also with `--fingerprint`. If it finds a vulnerability, `te-cl` is skipped, and other checks leave out payloads that would corrupt other users' requests on that target. The report lists both under `diagnostics`.
+`cl-te` always runs first, also with `--fingerprint`. Once `cl-te` or `te-cl` finds a vulnerability, later checks leave out payloads that would only prove the same direction again. `--thorough` sends those too, so that the report lists every technique that works. Payloads that would corrupt other users' requests on that target are always left out.
+
+The checks of one target share what they learn. If the target starts blocking or rate limiting the scan, smugglex stops and marks the remaining checks as skipped. The report lists everything that was left out under `diagnostics`, see [Output](/usage/output/#diagnostics).
 
 `cl-0` is an opt-in same-connection response-queue probe. It requires a control sequence and repeated response shift before reporting a finding.
 

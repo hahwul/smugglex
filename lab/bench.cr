@@ -1,4 +1,4 @@
-# Regression bench: runs the default smugglex checks against 13 local targets
+# Regression bench: runs the default smugglex checks against 16 local targets
 # and asserts three things per target: which check types are reported, which must
 # not be, and how many connections the scan may open.
 #
@@ -22,9 +22,10 @@ require "./support"
 
 # Request budgets: the most connections one scan may open. smugglex sends one
 # request per connection, so this is also the request count.
-MAX_CONNS_CLEAN = 180 # nothing to find, or a WAF that should end the scan early
-MAX_CONNS_CHAIN = 160 # a clean scan plus confirming and cross-checking findings
-MAX_CONNS_H2    =  20 # the h2-downgrade check alone
+MAX_CONNS_CLEAN = 110 # nothing to find, or a ban the scan has to notice
+MAX_CONNS_CHAIN =  70 # a finding, which spares the later checks most probes
+MAX_CONNS_STALL =  40 # a WAF that stalls on a header, learned once per scan
+MAX_CONNS_H2    =  10 # one of the HTTP/2 checks alone, over TLS
 
 # smugglex `--timeout`. The mocks answer 408/504 after 2 s, just below it.
 SCAN_TIMEOUT = 3
@@ -173,13 +174,169 @@ class TarpitWaf < Origin
   end
 end
 
-# Accepts the cleartext HTTP/2 upgrade.
-class H2cOrigin < Origin
-  private def intercept(socket, reader, head) : Bool
-    return false unless head.matches?(/^upgrade:[ \t]*h2c/im)
+# The part of HTTP/2 the mocks speak.
+module Http2
+  PREFACE_SIZE =   24
+  DATA         = 0_u8
+  HEADERS      = 1_u8
+  SETTINGS     = 4_u8
+  END_STREAM   = 1_u8
+  END_HEADERS  = 4_u8
+
+  STATUS_200 = Bytes[0x88]                         # indexed `:status 200`
+  STATUS_504 = Bytes[0x48, 0x03, 0x35, 0x30, 0x34] # literal `:status 504`
+
+  # Next frame as type, flags, stream and payload.
+  private def read_frame(reader : Lab::Reader) : {UInt8, UInt8, UInt32, Bytes}
+    header = reader.take(9)
+    size = header[0].to_i32 << 16 | header[1].to_i32 << 8 | header[2]
+    id = IO::ByteFormat::BigEndian.decode(UInt32, header[5, 4])
+    {header[3], header[4], id, reader.take(size)}
+  end
+
+  private def send_frame(stream : IO, type : UInt8, flags : UInt8, id : UInt32, payload : Bytes)
+    size = payload.size
+    stream.write(Bytes[(size >> 16) & 0xff, (size >> 8) & 0xff, size & 0xff, type, flags])
+    stream.write_bytes(id, IO::ByteFormat::BigEndian)
+    stream.write(payload)
+    stream.flush
+  end
+end
+
+# The cleartext upgrade to HTTP/2 (RFC 7540 section 3.2).
+module H2cUpgrade
+  include Http2
+
+  private def h2c_upgrade?(head : String) : Bool
+    head.matches?(/^upgrade:[ \t]*h2c[ \t]*\r$/im)
+  end
+
+  private def switch_protocols(socket : TCPSocket)
     socket << "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
     socket.flush
+  end
+
+  # Goes on in HTTP/2 after the upgrade: answers the upgraded request on stream
+  # 1 and every further one, until the client leaves.
+  private def speak_h2c(socket : TCPSocket, reader : Lab::Reader, server : String)
+    switch_protocols(socket)
+    send_frame(socket, SETTINGS, 0_u8, 0_u32, Bytes.empty)
+    answer(socket, 1_u32, server)
+    reader.take(PREFACE_SIZE)
+    loop do
+      type, _, id, _ = read_frame(reader)
+      answer(socket, id, server) if type == HEADERS
+    end
+  end
+
+  private def answer(socket : TCPSocket, id : UInt32, server : String)
+    fields = IO::Memory.new
+    fields.write(STATUS_200)
+    fields.write_byte(0x0f_u8) # literal without indexing, static name 54 (server)
+    fields.write_byte(0x27_u8)
+    fields.write_byte(server.bytesize.to_u8)
+    fields << server
+    send_frame(socket, HEADERS, END_HEADERS, id, fields.to_slice)
+    send_frame(socket, DATA, END_STREAM, id, PAGE.to_slice)
+    stats.body_bytes += PAGE.bytesize
+  end
+end
+
+# A single server that supports h2c itself. Nothing is bypassed by using it.
+class H2cOrigin < Origin
+  include H2cUpgrade
+
+  private def intercept(socket, reader, head) : Bool
+    return false unless h2c_upgrade?(head)
+    speak_h2c(socket, reader, server: "test") # as in `Lab.http_response`
     true
+  end
+end
+
+# Announces the switch to h2c, then never says another word.
+class H2cSilence < Origin
+  include H2cUpgrade
+
+  private def intercept(socket, reader, head) : Bool
+    return false unless h2c_upgrade?(head)
+    switch_protocols(socket)
+    reader.stall
+    true
+  end
+end
+
+# Copies bytes between two connections until one of them ends.
+module Relay
+  private def relay(client : IO, socket : TCPSocket, upstream : TCPSocket)
+    [socket, upstream].each { |side| side.read_timeout = Lab::IDLE_LIMIT }
+    spawn do
+      IO.copy(upstream, client)
+      socket.close_write
+    rescue IO::Error | OpenSSL::SSL::Error
+      # One side left.
+    end
+    IO.copy(client, upstream)
+  ensure
+    Lab.release(upstream)
+  end
+
+  private def connect_to(port : Int32) : TCPSocket
+    TCPSocket.new(Lab::HOST, port, connect_timeout: UPSTREAM_LIMIT)
+  rescue ex : Socket::Error
+    Lab::PortWatch.report_failure(ex)
+    raise ex
+  end
+end
+
+# A front-end that forwards `Upgrade: h2c` to a back-end which accepts it, and
+# relays blindly from then on. It answers everything else itself.
+class H2cFront < Origin
+  include H2cUpgrade
+  include Relay
+
+  @back_port = 0
+
+  def start : Nil
+    @back_port = listen { |socket| back_end(socket) }
+    super
+  end
+
+  private def back_end(socket : TCPSocket)
+    reader = Lab::Reader.new(socket, socket)
+    reader.until("\r\n\r\n")
+    speak_h2c(socket, reader, server: "app")
+  end
+
+  private def intercept(socket, reader, head) : Bool
+    return false unless h2c_upgrade?(head)
+    upstream = connect_to(@back_port)
+    upstream << head
+    upstream.write(reader.buffer)
+    relay(socket, socket, upstream)
+    true
+  end
+end
+
+# Terminates TLS in front of another mock, whose observations count.
+class TlsFront < Mock
+  include Relay
+
+  def initialize(@tls : OpenSSL::SSL::Context::Server, @inner : Mock)
+  end
+
+  def stats : Stats
+    @inner.stats
+  end
+
+  def start : Nil
+    @inner.start
+    @port = listen { |socket| serve(socket) }
+  end
+
+  private def serve(socket : TCPSocket)
+    client = OpenSSL::SSL::Socket::Server.new(socket, @tls, sync_close: false)
+    client.sync = true
+    relay(client, socket, connect_to(@inner.port))
   end
 end
 
@@ -292,15 +449,7 @@ end
 # the declared body length. A stream that ends before its declared body leaves
 # the back-end waiting; a request that delivers its body is answered at once.
 class H2Downgrade < Mock
-  PREFACE_SIZE =   24
-  DATA         = 0_u8
-  HEADERS      = 1_u8
-  SETTINGS     = 4_u8
-  END_STREAM   = 1_u8
-  END_HEADERS  = 4_u8
-
-  STATUS_200 = Bytes[0x88]                         # indexed `:status 200`
-  STATUS_504 = Bytes[0x48, 0x03, 0x35, 0x30, 0x34] # literal `:status 504`
+  include Http2
 
   # `gateway_limit`: when the front-end gives up with a 504, or nil for never.
   def initialize(@tls : OpenSSL::SSL::Context::Server, @gateway_limit : Time::Span?)
@@ -314,11 +463,7 @@ class H2Downgrade < Mock
     send_frame(stream, SETTINGS, 0_u8, 0_u32, Bytes.empty)
     fields, body = Bytes.empty, Bytes.empty
     loop do
-      header = reader.take(9)
-      size = header[0].to_i32 << 16 | header[1].to_i32 << 8 | header[2]
-      type, flags = header[3], header[4]
-      id = IO::ByteFormat::BigEndian.decode(UInt32, header[5, 4])
-      payload = reader.take(size)
+      type, flags, id, payload = read_frame(reader)
       case type
       when HEADERS then fields, body = payload, Bytes.empty
       when DATA    then body += payload
@@ -362,17 +507,9 @@ class H2Downgrade < Mock
     end
     0
   end
-
-  private def send_frame(stream : IO, type : UInt8, flags : UInt8, id : UInt32, payload : Bytes)
-    size = payload.size
-    stream.write(Bytes[(size >> 16) & 0xff, (size >> 8) & 0xff, size & 0xff, type, flags])
-    stream.write_bytes(id, IO::ByteFormat::BigEndian)
-    stream.write(payload)
-    stream.flush
-  end
 end
 
-# Server context for the HTTP/2 targets. The self-signed certificate and its key
+# Server context for the TLS targets. The self-signed certificate and its key
 # live in a private temporary directory just long enough to be loaded.
 def throwaway_tls : OpenSSL::SSL::Context::Server
   dir = File.tempname("smugglex-bench")
@@ -406,23 +543,22 @@ end
 # `expected`: check types that must be reported. `forbidden`: check types that
 # must not be; a target that expects nothing forbids everything. Any other
 # finding is shown but not judged, since one desync is often visible to several
-# checks. `known_gap`: why the target is allowed to miss its expectations; it is
-# then listed as GAP instead of FAIL.
+# checks. `notes`: diagnostics that must be in the report. `only`: run just this
+# check, over TLS. `known_gap`: why the target is allowed to miss its
+# expectations; it is then listed as GAP instead of FAIL.
 record Target,
   name : String,
   mock : Mock,
   max_connections : Int32,
   expected : Array(String) = [] of String,
   forbidden : Array(String) = [] of String,
+  notes : Array(String) = [] of String,
+  only : String? = nil,
   known_gap : String? = nil do
-  def h2? : Bool
-    mock.is_a?(H2Downgrade)
-  end
-
   def scan_args : Array(String)
     common = ["--json", "--timeout", SCAN_TIMEOUT.to_s]
-    if h2?
-      common + ["--insecure", "--checks", "h2-downgrade", "https://#{Lab::HOST}:#{mock.port}/"]
+    if check = only
+      common + ["--insecure", "--checks", check, "https://#{Lab::HOST}:#{mock.port}/"]
     else
       common + ["http://#{Lab::HOST}:#{mock.port}/"]
     end
@@ -430,7 +566,7 @@ record Target,
 
   # Checks without which the scan did not do its job.
   def required_checks : Array(String)
-    h2? ? ["h2-downgrade"] : ["cl-te", "te-cl"]
+    (check = only) ? [check] : ["cl-te", "te-cl", "h2c"]
   end
 end
 
@@ -442,10 +578,13 @@ def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
     Target.new("plain_200kb", Origin.new(page: "y" * 200_000), MAX_CONNS_CLEAN),
     Target.new("cl_only", Origin.new(rule: :never), MAX_CONNS_CLEAN),
     Target.new("waf_ban", BanningWaf.new, MAX_CONNS_CLEAN),
-    Target.new("waf_tarpit", TarpitWaf.new, MAX_CONNS_CLEAN),
+    Target.new("waf_tarpit", TarpitWaf.new, MAX_CONNS_STALL),
+    Target.new("h2c_native", H2cOrigin.new, MAX_CONNS_CLEAN, notes: ["h2c_upgrade_accepted"]),
+    Target.new("h2c_101", H2cSilence.new, MAX_CONNS_CLEAN, notes: ["h2c_101_without_tunnel"]),
     # --- vulnerable ---
-    Target.new("h2c_101", H2cOrigin.new, MAX_CONNS_CLEAN, expected: ["h2c"],
-      known_gap: "a 101 answer to `Upgrade: h2c` is not a signal yet"),
+    Target.new("h2c_tunnel", H2cFront.new, MAX_CONNS_CLEAN, expected: ["h2c"],
+      forbidden: ["cl-te", "te-cl", "te-te", "cl-edge"]),
+    Target.new("h2c_tls", TlsFront.new(tls, H2cFront.new), MAX_CONNS_H2, expected: ["h2c"], only: "h2c"),
     Target.new("clte", Chain.new(front: :never, back: :strict), MAX_CONNS_CHAIN,
       expected: ["cl-te"], forbidden: ["te-cl"]),
     Target.new("tecl", Chain.new(front: :strict, back: :never), MAX_CONNS_CHAIN,
@@ -456,9 +595,9 @@ def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
       Chain.new(front: :strict, back: :space_before_colon, back_limit: 0.5.seconds), MAX_CONNS_CHAIN,
       expected: ["cl-te"], forbidden: ["te-cl"]),
     Target.new("h2_hang", H2Downgrade.new(tls, gateway_limit: nil), MAX_CONNS_H2,
-      expected: ["h2-downgrade"]),
+      expected: ["h2-downgrade"], only: "h2-downgrade"),
     Target.new("h2_504", H2Downgrade.new(tls, gateway_limit: 2.seconds), MAX_CONNS_H2,
-      expected: ["h2-downgrade"]),
+      expected: ["h2-downgrade"], only: "h2-downgrade"),
   ]
 end
 
@@ -478,6 +617,8 @@ record Result, target : Target, scan : Lab::Scan, connections : Int32, unique : 
     list = (target.expected - found).map { |type| "missed #{type}" }
     wrong = target.expected.empty? ? found : found & target.forbidden
     list.concat(wrong.map { |type| "wrongly reported #{type}" })
+    noted = scan.checks.flat_map { |check| Lab.strings(check, "diagnostics") }
+    list.concat((target.notes - noted).map { |note| "no note #{note}" })
     if connections > target.max_connections
       list << "#{connections} connections, limit #{target.max_connections}"
     end

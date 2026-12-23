@@ -10,8 +10,8 @@ smugglex includes 10 checks for HTTP request smuggling. They look for difference
 | [CL.TE](/checks/cl-te/) | Content-Length vs Transfer-Encoding |
 | [TE.CL](/checks/te-cl/) | Transfer-Encoding vs Content-Length |
 | [TE.TE](/checks/te-te/) | Transfer-Encoding obfuscation with two headers |
-| [H2C](/checks/h2c/) | HTTP/2 Cleartext smuggling |
-| [H2](/checks/h2/) | HTTP/2 protocol smuggling |
+| [H2C](/checks/h2c/) | HTTP/2 tunnel past the front-end through a forwarded `Upgrade: h2c` |
+| [H2](/checks/h2/) | HTTP/2 syntax in HTTP/1.1 requests; only when named or with `--thorough` |
 | [CL-Edge](/checks/cl-edge/) | Content-Length edge cases |
 | [CL.0](/checks/cl-0/) | Opt-in same-connection CL.0 response-queue probe |
 | [0.CL](/checks/0-cl/) | Opt-in Expect/body-pause 0.CL response-queue probe |
@@ -24,7 +24,7 @@ smugglex includes 10 checks for HTTP request smuggling. They look for difference
 smugglex -c cl-te,te-cl https://target.com
 ```
 
-With no `-c/--checks`, smugglex runs the default set (`cl-te`, `te-cl`, `te-te`, `h2c`, `h2`, `cl-edge`, plus `h2-downgrade` on `https` targets). The opt-in `cl-0`, `0-cl`, and `parser-discrepancy` checks run only when named explicitly.
+With no `-c/--checks`, smugglex runs the default set (`cl-te`, `te-cl`, `te-te`, `h2c`, `cl-edge`, plus `h2-downgrade` on `https` targets). `--thorough` adds `h2`. The opt-in `cl-0`, `0-cl`, and `parser-discrepancy` checks run only when named explicitly.
 
 ## HTTP/2 Downgrade
 
@@ -41,6 +41,8 @@ If the front-end's own back-end timeout is close to `--timeout`, answers can alt
 ## Detection Method
 
 For timing-based checks, smugglex compares response times with a baseline. A response counts as delayed when it exceeds both 1 second and the baseline threshold. The threshold is the larger of 3× the median baseline time and the slowest baseline time plus 500 ms. A delay can be a sign of desynchronization.
+
+The `h2c` check does not use timing. It reports a target only after a request was answered over HTTP/2 behind an accepted upgrade. See [H2C](/checks/h2c/).
 
 The opt-in `cl-0` check uses a different signal: it sends a setup request and a normal follow-up over the same connection, verifies the control sequence against a fresh baseline, and requires the response-queue shift to reproduce.
 

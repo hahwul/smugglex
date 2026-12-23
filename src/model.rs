@@ -45,10 +45,10 @@ pub struct CheckResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detection_signals: Vec<String>,
     /// Diagnostic notes about the scan run itself, distinct from
-    /// vulnerability evidence. Currently used to record early-termination
-    /// reasons such as "early_termination:consecutive_fp_rejections=3",
-    /// emitted when the check was abandoned because the backend repeatedly
-    /// hit the control-based FP rule for this payload shape.
+    /// vulnerability evidence: why a check stopped early
+    /// ("early_termination:header_reactive_stall", "blocked_or_rate_limited"),
+    /// was not run ("skipped:cl_te_confirmed"), or left payloads out
+    /// ("skipped_payloads:header_reactive=4").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
 }
@@ -72,6 +72,16 @@ impl CheckResult {
             confidence: None,
             detection_signals: Vec::new(),
             diagnostics: vec![format!("check_failed: {}", error)],
+        }
+    }
+
+    /// Result of a check that was not run, so that it is never missing from the
+    /// report without an explanation.
+    pub fn skipped(check_type: &str, reason: &str) -> Self {
+        CheckResult {
+            normal_status: "SKIPPED".to_string(),
+            diagnostics: vec![format!("skipped:{reason}")],
+            ..Self::failed(check_type, "")
         }
     }
 }

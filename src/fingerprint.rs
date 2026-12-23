@@ -236,7 +236,7 @@ pub async fn fingerprint_target_with_authority(
     })
 }
 
-/// Suggest an ordered list of check types based on the detected proxy.
+/// Suggest an order for the default checks based on the detected proxy.
 ///
 /// `cl-te` always comes first: the TE.CL-direction probes of the other checks are
 /// only safe once the target is known not to be vulnerable to CL.TE. The checks
@@ -245,21 +245,21 @@ pub async fn fingerprint_target_with_authority(
 /// - HAProxy: TE.CL issues have been documented
 pub fn suggest_checks(fingerprint: &FingerprintResult) -> Vec<&'static str> {
     match &fingerprint.detected_proxy {
-        ProxyType::Nginx => vec!["cl-te", "te-te", "te-cl", "h2c", "h2", "cl-edge"],
-        ProxyType::CloudFront | ProxyType::Akamai | ProxyType::Fastly | ProxyType::Cloudflare => {
-            vec!["cl-te", "te-te", "te-cl", "h2", "h2c", "cl-edge"]
-        }
-        ProxyType::Envoy | ProxyType::Caddy => {
-            vec!["cl-te", "te-cl", "te-te", "h2", "h2c", "cl-edge"]
-        }
-        ProxyType::Apache
+        ProxyType::Nginx
+        | ProxyType::CloudFront
+        | ProxyType::Akamai
+        | ProxyType::Fastly
+        | ProxyType::Cloudflare => vec!["cl-te", "te-te", "te-cl", "h2c", "cl-edge"],
+        ProxyType::Envoy
+        | ProxyType::Caddy
+        | ProxyType::Apache
         | ProxyType::HAProxy
         | ProxyType::Squid
         | ProxyType::IIS
         | ProxyType::Traefik
         | ProxyType::Varnish
         | ProxyType::ATS
-        | ProxyType::Unknown(_) => vec!["cl-te", "te-cl", "te-te", "h2c", "h2", "cl-edge"],
+        | ProxyType::Unknown(_) => vec!["cl-te", "te-cl", "te-te", "h2c", "cl-edge"],
     }
 }
 
@@ -388,7 +388,7 @@ mod tests {
         };
         assert_eq!(
             suggest_checks(&fp),
-            vec!["cl-te", "te-cl", "te-te", "h2c", "h2", "cl-edge"]
+            vec!["cl-te", "te-cl", "te-te", "h2c", "cl-edge"]
         );
     }
 
@@ -402,7 +402,7 @@ mod tests {
             raw_headers: HashMap::new(),
         };
         let checks = suggest_checks(&fp);
-        assert_eq!(checks.len(), 6);
+        assert_eq!(checks.len(), 5);
     }
 
     #[test]

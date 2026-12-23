@@ -21,6 +21,8 @@ Additional techniques include whitespace injection, control characters, line wra
 
 Either server can be the one that falls back to `Content-Length`, so each pair is tested in both directions with the [CL.TE](/checks/cl-te/) and [TE.CL](/checks/te-cl/) probes. All CL.TE probes come first, and the TE.CL probes follow only if they found nothing. The finding names the direction in its signals, for example `direction:CL.TE`.
 
+If [CL.TE](/checks/cl-te/) already found a vulnerability, this check is skipped, because its probes would repeat the finding or corrupt other users' requests. After a TE.CL finding it tests the CL.TE direction only. Use `--thorough` to list the obfuscations that work on such a target.
+
 ## Run
 
 ```bash

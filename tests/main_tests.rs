@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 
 #[path = "harness/chain.rs"]
 mod chain;
-use chain::{ChainConfig, Framing, MockChain};
+use chain::{ChainConfig, Framing, MockChain, TeWaf};
 
 /// Helper function to start a mock HTTP server
 async fn start_test_server() -> (String, u16, tokio::task::JoinHandle<()>) {
@@ -652,20 +652,31 @@ async fn test_results_aggregation() {
     assert_eq!(results.len(), 2);
 }
 
-/// Scan a mock chain with the real binary and return its checks.
-async fn scan_chain(chain: &MockChain, extra_args: &[&str]) -> Vec<serde_json::Value> {
+fn url_of(chain: &MockChain) -> String {
+    format!("http://{}:{}/", chain.host, chain.port)
+}
+
+/// Run the real binary in the background of the mock targets.
+async fn run_smugglex(args: &[&str]) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_smugglex"));
-    command
-        .args(["--json", "-t", "5"])
-        .args(extra_args)
-        .arg(format!("http://{}:{}/", chain.host, chain.port));
-    let output = tokio::task::spawn_blocking(move || command.output())
+    command.args(args);
+    tokio::task::spawn_blocking(move || command.output())
         .await
         .unwrap()
-        .expect("failed to run smugglex");
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("stdout must be one JSON document");
-    json["results"][0]["checks"].as_array().unwrap().clone()
+        .expect("failed to run smugglex")
+}
+
+fn json_report(output: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).expect("stdout must be one JSON document")
+}
+
+/// Scan a mock chain with the real binary and return its checks.
+async fn scan_chain(chain: &MockChain, extra_args: &[&str]) -> Vec<serde_json::Value> {
+    let url = url_of(chain);
+    let mut args = vec!["--json", "-t", "5", &url];
+    args.extend(extra_args);
+    let report = json_report(&run_smugglex(&args).await);
+    report["results"][0]["checks"].as_array().unwrap().clone()
 }
 
 fn find_check<'a>(checks: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
@@ -684,8 +695,7 @@ async fn test_te_cl_probes_withheld_after_cl_te_is_confirmed() {
         front: Framing::ContentLength,
         back: Framing::TransferEncoding,
         body_timeout: Some(std::time::Duration::from_millis(500)),
-        ban_after: None,
-        body_delay: None,
+        ..ChainConfig::default()
     })
     .await;
     // te-cl is named first: the requested order must not matter.
@@ -694,10 +704,13 @@ async fn test_te_cl_probes_withheld_after_cl_te_is_confirmed() {
     assert_eq!(checks.len(), 6, "no check may be dropped from the report");
     assert_eq!(checks[0]["check_type"], "cl-te");
     assert_eq!(checks[0]["vulnerable"], true);
-    let te_cl = find_check(&checks, "te-cl");
-    assert_eq!(te_cl["vulnerable"], false);
-    assert_eq!(te_cl["diagnostics"][0], "skipped:cl_te_confirmed");
-    for name in ["te-te", "h2c", "h2", "cl-edge"] {
+    // Every payload of these two either strands a byte or repeats the finding.
+    for name in ["te-cl", "te-te"] {
+        let check = find_check(&checks, name);
+        assert_eq!(check["vulnerable"], false);
+        assert_eq!(check["diagnostics"][0], "skipped:cl_te_confirmed");
+    }
+    for name in ["h2", "cl-edge"] {
         let diagnostics = &find_check(&checks, name)["diagnostics"];
         assert!(
             diagnostics[0]
@@ -730,9 +743,7 @@ async fn test_thorough_selects_the_full_corpus() {
         let chain = MockChain::start(ChainConfig {
             front: Framing::ContentLength,
             back: Framing::ContentLength,
-            body_timeout: None,
-            ban_after: None,
-            body_delay: None,
+            ..ChainConfig::default()
         })
         .await;
         let checks = scan_chain(&chain, extra_args).await;
@@ -746,4 +757,209 @@ async fn test_thorough_selects_the_full_corpus() {
     }
     let full = smugglex::payloads::get_te_cl_payloads("/", "h.test", "POST", &[], &[]).len();
     assert_eq!(sent, [21, full, 30]);
+}
+
+/// Once a direction is confirmed, the other checks stop proving it again, unless
+/// the tester asked for every technique that works.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_confirmed_direction_is_retested_by_thorough_scans_only() {
+    use smugglex::payloads::ProbeDirection;
+
+    for (front, back, check, direction, diagnostic) in [
+        (
+            Framing::ContentLength,
+            Framing::TransferEncoding,
+            "cl-te",
+            ProbeDirection::ClTe,
+            "skipped:cl_te_confirmed",
+        ),
+        (
+            Framing::TransferEncoding,
+            Framing::ContentLength,
+            "te-cl",
+            ProbeDirection::TeCl,
+            "skipped_payloads:te_cl_confirmed=4",
+        ),
+    ] {
+        for thorough in [false, true] {
+            let chain = MockChain::start(ChainConfig {
+                front,
+                back,
+                body_timeout: Some(std::time::Duration::from_millis(400)),
+                ..ChainConfig::default()
+            })
+            .await;
+            let mut args = vec!["-c", "cl-te,te-cl,te-te"];
+            args.extend(thorough.then_some("--thorough"));
+            let checks = scan_chain(&chain, &args).await;
+
+            assert_eq!(find_check(&checks, check)["vulnerable"], true);
+            let te_te = find_check(&checks, "te-te");
+            assert_eq!(te_te["vulnerable"], thorough, "{te_te}");
+            let mut repeat =
+                b"Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n".to_vec();
+            repeat.extend_from_slice(direction.probe_framing().1);
+            let repeated = chain.requests().iter().any(|r| r.ends_with(&repeat));
+            assert_eq!(repeated, thorough);
+            if thorough {
+                let signal = format!("direction:{}", direction.label());
+                let signals = te_te["detection_signals"].as_array().unwrap();
+                assert!(signals.contains(&signal.into()), "{te_te}");
+            } else {
+                assert_eq!(te_te["diagnostics"][0], diagnostic);
+            }
+        }
+    }
+}
+
+/// A target that starts refusing everything ends its scan: the check that ran into
+/// it says so, and the rest are listed as skipped instead of clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ban_stops_the_scan_visibly() {
+    // Requests with the plain header that are still answered normally.
+    const ALLOWED: usize = 3;
+    let config = ChainConfig {
+        ban_after: Some(ALLOWED),
+        ..ChainConfig::default()
+    };
+    let chain = MockChain::start(config).await;
+    let url = url_of(&chain);
+    let args = ["--json", "-t", "5", "-c"];
+    let checks = "cl-te,te-cl,te-te,h2c,h2,cl-edge,parser-discrepancy,cl-0,0-cl";
+    let output = run_smugglex(&[&args[..], &[checks, &url]].concat()).await;
+    let report = json_report(&output);
+    let results = report["results"][0]["checks"].as_array().unwrap();
+
+    assert_eq!(results.len(), 9, "no check may be dropped from the report");
+    let stopped = results
+        .iter()
+        .position(|check| check["diagnostics"][0] == "blocked_or_rate_limited")
+        .expect("the running check must name the block");
+    assert_ne!(results[stopped]["normal_status"], "SKIPPED");
+    for (index, check) in results.iter().enumerate() {
+        assert_eq!(check["vulnerable"], false);
+        if index > stopped {
+            assert_eq!(check["diagnostics"][0], "skipped:blocked_or_rate_limited");
+        }
+    }
+
+    let requests = chain.requests();
+    let banned_at = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| String::from_utf8_lossy(r).contains("\r\nTransfer-Encoding: chunked\r\n"))
+        .nth(ALLOWED)
+        .unwrap()
+        .0;
+    assert!(
+        requests.len() - banned_at <= 5 + 2,
+        "{} requests after the ban",
+        requests.len() - banned_at
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("blocks or rate limits the scan"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("HTTP/1.1 403 Forbidden"), "{stderr}");
+
+    // Human output must not end like a clean scan either, not even a quiet one.
+    let chain = MockChain::start(config).await;
+    let output = run_smugglex(&["-t", "5", "-q", &url_of(&chain)]).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for warning in ["blocks or rate limits the scan", "the scan is incomplete"] {
+        assert!(stdout.contains(warning), "{stdout}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_finding_survives_a_later_ban() {
+    // cl-te needs 7 requests with the plain header to confirm: one probe and three
+    // rounds of control and probe. The ban comes while te-te repeats that.
+    let chain = MockChain::start(ChainConfig {
+        back: Framing::TransferEncoding,
+        body_timeout: Some(std::time::Duration::from_millis(400)),
+        ban_after: Some(9),
+        ..ChainConfig::default()
+    })
+    .await;
+    let checks = scan_chain(&chain, &["--thorough"]).await;
+    assert_eq!(find_check(&checks, "cl-te")["vulnerable"], true);
+    let te_te = find_check(&checks, "te-te");
+    assert_eq!(te_te["vulnerable"], false);
+    assert!(
+        te_te["diagnostics"]
+            .as_array()
+            .unwrap()
+            .contains(&"blocked_or_rate_limited".into()),
+        "{te_te}"
+    );
+    for name in ["h2c", "h2", "cl-edge"] {
+        assert_eq!(
+            find_check(&checks, name)["diagnostics"][0],
+            "skipped:blocked_or_rate_limited"
+        );
+    }
+}
+
+/// parser-discrepancy compares with a control without Transfer-Encoding, so it has
+/// to know about targets that stall on the header itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_parser_discrepancy_respects_header_reactive_targets() {
+    let chain = MockChain::start(ChainConfig {
+        te_waf: Some(TeWaf::Stall(std::time::Duration::from_secs(3))),
+        ..ChainConfig::default()
+    })
+    .await;
+    let url = url_of(&chain);
+    let args = ["--json", "-t", "1", "-c", "cl-te,parser-discrepancy", &url];
+    let report = json_report(&run_smugglex(&args).await);
+    let checks = report["results"][0]["checks"].as_array().unwrap();
+    let parser = find_check(checks, "parser-discrepancy");
+    assert_eq!(parser["vulnerable"], false, "{parser}");
+    let diagnostics = parser["diagnostics"].as_array().unwrap();
+    for prefix in [
+        "early_termination:header_reactive_stall",
+        "skipped_payloads:header_reactive=",
+    ] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.as_str().unwrap().starts_with(prefix)),
+            "{prefix}: {parser}"
+        );
+    }
+}
+
+/// Targets are reported in the order they were given, however long each takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_concurrent_targets_keep_their_order() {
+    let mut chains = Vec::new();
+    for body_delay in [
+        Some(std::time::Duration::from_millis(100)),
+        None,
+        None,
+        None,
+    ] {
+        chains.push(
+            MockChain::start(ChainConfig {
+                body_delay,
+                ..ChainConfig::default()
+            })
+            .await,
+        );
+    }
+    let urls: Vec<String> = chains.iter().map(url_of).collect();
+    let mut args = vec!["--json", "-t", "5", "-c", "te-te", "-j", "2"];
+    args.extend(urls.iter().map(String::as_str));
+    let output = run_smugglex(&args).await;
+    assert_eq!(output.status.code(), Some(0));
+    let report = json_report(&output);
+    let targets: Vec<&str> = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["target"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets, urls);
 }

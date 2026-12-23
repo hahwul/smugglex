@@ -18,8 +18,9 @@ use smugglex::payloads::{
     PayloadTier, get_cl_te_payloads_for, get_te_cl_payloads_for, get_te_te_payloads_for,
 };
 use smugglex::scanner::{
-    CONFIRMATION_RETRIES, CheckParams, DEFAULT_BASELINE_COUNT, MIN_DELAY_MS, TIMING_MULTIPLIER,
-    run_checks_for_type,
+    BLOCK_RECHECK_INTERVAL, BLOCKED, CONFIRMATION_RETRIES, CheckParams, DEFAULT_BASELINE_COUNT,
+    MIN_DELAY_MS, ScanSession, TIMING_MULTIPLIER, run_checks_for_type,
+    run_checks_for_type_in_session,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +30,7 @@ use tokio::net::TcpListener;
 
 #[path = "harness/chain.rs"]
 mod chain;
-use chain::{ChainConfig, Framing, MockChain};
+use chain::{ChainConfig, Framing, MockChain, TeWaf};
 
 // ========== Constants Tests ==========
 
@@ -1789,8 +1790,8 @@ async fn test_slow_body_route_does_not_hide_cl_te() {
             front: Framing::ContentLength,
             back,
             body_timeout: Some(Duration::from_millis(800)),
-            ban_after: None,
             body_delay: Some(Duration::from_millis(500)),
+            ..ChainConfig::default()
         })
     };
     // The mock ignores obfuscated headers, so the technique that works comes
@@ -1832,8 +1833,7 @@ async fn test_sub_second_cl_te_detected() {
         front: Framing::ContentLength,
         back: Framing::TransferEncoding,
         body_timeout: Some(Duration::from_millis(600)),
-        ban_after: None,
-        body_delay: None,
+        ..ChainConfig::default()
     })
     .await;
     let payloads = get_cl_te_payloads_for(PayloadTier::Core, "/", &chain.host, "POST", &[], &[]);
@@ -1871,8 +1871,7 @@ async fn test_directions_are_not_confused() {
                 front,
                 back,
                 body_timeout,
-                ban_after: None,
-                body_delay: None,
+                ..ChainConfig::default()
             })
             .await;
             let result = run_check(check, &chain.host, chain.port, payloads).await;
@@ -1906,8 +1905,7 @@ async fn test_te_te_reports_the_direction() {
             front,
             back,
             body_timeout: Some(Duration::from_millis(600)),
-            ban_after: None,
-            body_delay: None,
+            ..ChainConfig::default()
         })
         .await;
         let payloads =
@@ -1938,9 +1936,7 @@ async fn test_second_request_desync_detected_without_timing_signal() {
     let chain = MockChain::start(ChainConfig {
         front: Framing::ContentLength,
         back: Framing::TransferEncoding,
-        body_timeout: None,
-        ban_after: None,
-        body_delay: None,
+        ..ChainConfig::default()
     })
     .await;
     let payloads = get_cl_te_payloads_for(PayloadTier::Core, "/", &chain.host, "POST", &[], &[]);
@@ -1964,9 +1960,7 @@ async fn test_second_request_probe_runs_for_cl_te_only() {
     let chain = MockChain::start(ChainConfig {
         front: Framing::ContentLength,
         back: Framing::ContentLength,
-        body_timeout: None,
-        ban_after: None,
-        body_delay: None,
+        ..ChainConfig::default()
     })
     .await;
     for (check, plants) in [("te-te", 0), ("cl-te", 1)] {
@@ -1998,9 +1992,8 @@ async fn test_ban_after_n_requests_is_not_a_second_request_desync() {
         let chain = MockChain::start(ChainConfig {
             front: Framing::ContentLength,
             back: Framing::ContentLength,
-            body_timeout: None,
             ban_after: Some(ban_after),
-            body_delay: None,
+            ..ChainConfig::default()
         })
         .await;
         let result = run_check("cl-te", &chain.host, chain.port, payloads.clone()).await;
@@ -2601,4 +2594,283 @@ async fn only_the_second_request_plant_reads_large_pages_to_the_end() {
             String::from_utf8_lossy(request)
         );
     }
+}
+
+// ========== Scan Session Tests ==========
+
+/// Run one check of a scan against `chain`.
+async fn run_in_session(
+    session: &mut ScanSession,
+    chain: &MockChain,
+    check_name: &str,
+    attack_requests: Vec<Vec<u8>>,
+) -> CheckResult {
+    let pb = ProgressBar::hidden();
+    let params = CheckParams {
+        pb: &pb,
+        check_name,
+        host: &chain.host,
+        port: chain.port,
+        path: "/",
+        attack_requests,
+        timeout: 5,
+        verbose: false,
+        use_tls: false,
+        export_dir: None,
+        current_check: 1,
+        total_checks: 1,
+        delay: 0,
+        baseline_count: DEFAULT_BASELINE_COUNT,
+    };
+    run_checks_for_type_in_session(params, session)
+        .await
+        .unwrap()
+}
+
+/// The core payloads of the three checks that are about Transfer-Encoding.
+fn te_checks(headers: &[String], cookies: &[String]) -> [(&'static str, Vec<Vec<u8>>); 3] {
+    let tier = PayloadTier::Core;
+    [
+        (
+            "cl-te",
+            get_cl_te_payloads_for(tier, "/", "h.test", "POST", headers, cookies),
+        ),
+        (
+            "te-cl",
+            get_te_cl_payloads_for(tier, "/", "h.test", "POST", headers, cookies),
+        ),
+        (
+            "te-te",
+            get_te_te_payloads_for(tier, "/", "h.test", "POST", headers, cookies),
+        ),
+    ]
+}
+
+fn count_starting_with(chain: &MockChain, start: &[u8]) -> usize {
+    chain
+        .requests()
+        .iter()
+        .filter(|request| request.starts_with(start))
+        .count()
+}
+
+fn is_plain_post(request: &[u8]) -> bool {
+    request.starts_with(b"POST ") && request.ends_with(b"Content-Length: 0\r\n\r\n")
+}
+
+#[tokio::test]
+async fn test_baseline_is_measured_once_per_scan() {
+    let chain = MockChain::start(ChainConfig::default()).await;
+    let mut session = ScanSession::new(&[], &[], false);
+    let mut probes = 0;
+    for (check, payloads) in te_checks(&[], &[]) {
+        probes += payloads.len();
+        let result = run_in_session(&mut session, &chain, check, payloads).await;
+        assert_eq!(result.normal_status, "HTTP/1.1 200 OK");
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+    // 3 GET + 3 POST, and the plant of cl-te with its 3 follow-ups.
+    assert_eq!(chain.requests().len(), probes + 6 + 4);
+
+    // Another method or authority is another baseline.
+    for (method, authority) in [("PUT", "h.test"), ("PUT", "other.test")] {
+        let payloads = get_te_te_payloads_for(PayloadTier::Core, "/", authority, method, &[], &[]);
+        let before = chain.requests().len();
+        run_in_session(&mut session, &chain, "te-te", payloads.clone()).await;
+        assert_eq!(chain.requests().len() - before, payloads.len() + 6);
+    }
+}
+
+/// On an authenticated route a baseline without the user's credentials is a 401,
+/// and comparing anything with it is meaningless.
+#[tokio::test]
+async fn test_baseline_and_followups_carry_user_headers_and_cookies() {
+    let headers = [
+        "Authorization: Bearer t",
+        "Content-Length: 99",
+        "Connection: upgrade",
+        "Host: other.test",
+    ]
+    .map(String::from);
+    let cookies = ["sid=1".to_string(), "theme=dark".to_string()];
+    // Answers an incomplete body at once, so that only the follow-ups reveal it.
+    let chain = MockChain::start(ChainConfig {
+        back: Framing::TransferEncoding,
+        required_header: Some("Authorization: Bearer t"),
+        ..ChainConfig::default()
+    })
+    .await;
+    let mut session = ScanSession::new(&headers, &cookies, false);
+    // The payload generators would copy the framing headers too.
+    let [(check, payloads), ..] = te_checks(&headers[..1], &cookies);
+    let result = run_in_session(&mut session, &chain, check, payloads).await;
+
+    assert_eq!(result.normal_status, "HTTP/1.1 200 OK");
+    assert!(
+        has_signal(&result, "second_request_desync"),
+        "{:?}",
+        result.diagnostics
+    );
+    let ordinary: Vec<String> = chain
+        .requests()
+        .iter()
+        .filter(|request| request.starts_with(b"GET ") || is_plain_post(request))
+        .map(|request| String::from_utf8_lossy(request).into_owned())
+        .collect();
+    // 6 baseline requests and 3 follow-ups for each of 2 plants and 1 benign one.
+    assert_eq!(ordinary.len(), 15);
+    for request in ordinary {
+        assert!(
+            request.contains("\r\nAuthorization: Bearer t\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains("\r\nCookie: sid=1; theme=dark\r\n"),
+            "{request}"
+        );
+        for foreign in ["99", "upgrade", "other.test"] {
+            assert!(!request.contains(foreign), "{foreign} in {request}");
+        }
+    }
+}
+
+/// A WAF that refuses every probe but answers everything else has not blocked the
+/// scanner, and finding that out may only cost a few requests.
+#[tokio::test]
+async fn test_waf_that_refuses_te_requests_only_is_not_a_block() {
+    let chain = MockChain::start(ChainConfig {
+        te_waf: Some(TeWaf::Refuse),
+        ..ChainConfig::default()
+    })
+    .await;
+    let mut session = ScanSession::new(&[], &[], false);
+    let mut probes = 0;
+    for (check, payloads) in te_checks(&[], &[]) {
+        probes += payloads.len();
+        let result = run_in_session(&mut session, &chain, check, payloads).await;
+        assert!(!result.vulnerable);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+    assert!(!session.is_blocked());
+    // Beyond the baseline and the follow-ups: one GET per interval, and one at the
+    // end of each check.
+    let rechecks = count_starting_with(&chain, b"GET ") - 3 - 3;
+    assert!(
+        (1..=probes / BLOCK_RECHECK_INTERVAL + 3).contains(&rechecks),
+        "{rechecks} rechecks for {probes} probes"
+    );
+}
+
+/// A ban that swallows requests looks like a header-reactive stall at first: the
+/// probe and its control both time out.
+#[tokio::test]
+async fn test_silent_ban_is_not_a_header_reactive_stall() {
+    let chain = MockChain::start(ChainConfig {
+        ban_after: Some(0),
+        silent_ban: true,
+        ..ChainConfig::default()
+    })
+    .await;
+    let pb = ProgressBar::hidden();
+    let mut session = ScanSession::new(&[], &[], false);
+    let [(check_name, attack_requests), ..] = te_checks(&[], &[]);
+    let params = CheckParams {
+        pb: &pb,
+        check_name,
+        host: &chain.host,
+        port: chain.port,
+        path: "/",
+        attack_requests,
+        timeout: 1,
+        verbose: false,
+        use_tls: false,
+        export_dir: None,
+        current_check: 1,
+        total_checks: 1,
+        delay: 0,
+        baseline_count: DEFAULT_BASELINE_COUNT,
+    };
+    let result = run_checks_for_type_in_session(params, &mut session)
+        .await
+        .unwrap();
+    assert_eq!(result.diagnostics, [BLOCKED]);
+    assert!(!result.vulnerable);
+    // 6 baseline requests, the probe, its control, and the baseline GET twice.
+    assert_eq!(chain.requests().len(), 10);
+}
+
+/// Every probe is slow together with its control on a header-reactive target, so
+/// each repetition costs two stalls. Later checks must profit from the first.
+#[tokio::test]
+async fn test_header_reactive_lines_are_shared() {
+    let chain = MockChain::start(ChainConfig {
+        te_waf: Some(TeWaf::Stall(Duration::from_millis(500))),
+        ..ChainConfig::default()
+    })
+    .await;
+    let mut session = ScanSession::new(&[], &[], false);
+    let stall = "early_termination:header_reactive_stall";
+    let [(_, cl_te), (_, te_cl), _] = te_checks(&[], &[]);
+
+    let result = run_in_session(&mut session, &chain, "cl-te", cl_te.clone()).await;
+    assert_eq!(result.diagnostics, [stall]);
+
+    // The two lines known by now are left out, and the third ends the check.
+    let before = chain.requests().len();
+    let result = run_in_session(&mut session, &chain, "te-cl", te_cl.clone()).await;
+    assert!(result.diagnostics.contains(&stall.to_string()));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.starts_with("skipped_payloads:header_reactive="))
+    );
+    let sent = chain.requests().split_off(before);
+    let te_requests: Vec<_> = sent
+        .iter()
+        .filter(|r| String::from_utf8_lossy(r).contains("Transfer-Encoding"))
+        .collect();
+    assert_eq!(te_requests.len(), 2, "one probe and its control");
+    assert_eq!(te_requests[0], &te_cl[2]);
+
+    // Payloads without the header are not affected.
+    let plain = b"POST / HTTP/1.1\r\nHost: h.test\r\nContent-Length: 2\r\n\r\nok".to_vec();
+    let mixed = vec![te_cl[0].clone(), te_cl[5].clone(), plain.clone()];
+    let before = chain.requests().len();
+    let result = run_in_session(&mut session, &chain, "cl-edge", mixed).await;
+    assert_eq!(
+        result.diagnostics,
+        [stall, "skipped_payloads:header_reactive=1"]
+    );
+    let sent = chain.requests().split_off(before);
+    assert!(!sent.contains(&te_cl[0]));
+    assert!(sent.contains(&plain), "abandoning must not drop it");
+
+    // Nothing left to send is no clean result either.
+    let before = chain.requests().len();
+    let result = run_in_session(&mut session, &chain, "te-te", te_cl[..2].to_vec()).await;
+    assert_eq!(result.diagnostics, ["skipped:header_reactive"]);
+    assert_eq!(chain.requests().len(), before);
+}
+
+/// Payloads without a control (no Transfer-Encoding) are judged by the baseline
+/// alone. When the target has become slow since an earlier check measured it, the
+/// check has to notice instead of reporting the slowness.
+#[tokio::test]
+async fn test_inherited_baseline_does_not_convict_a_target_that_slowed_down() {
+    let chain = MockChain::start(ChainConfig {
+        slow_after: Some((7, Duration::from_millis(1200))),
+        ..ChainConfig::default()
+    })
+    .await;
+    let mut session = ScanSession::new(&[], &[], false);
+    let upgrade = b"POST / HTTP/1.1\r\nHost: h.test\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let result = run_in_session(&mut session, &chain, "h2c", vec![upgrade.clone()]).await;
+    assert!(!result.vulnerable);
+    assert_eq!(chain.requests().len(), 7, "one baseline and one probe");
+
+    let result = run_in_session(&mut session, &chain, "h2", vec![upgrade; 2]).await;
+    assert!(!result.vulnerable, "{:?}", result.detection_signals);
+    assert!(result.normal_duration_ms >= 1200);
+    assert_eq!(chain.requests().len(), 7 + 6 + 2, "measured again, once");
 }

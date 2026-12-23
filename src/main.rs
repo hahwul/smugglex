@@ -1,11 +1,12 @@
 use clap::{CommandFactory, Parser};
 use colored::*;
+use futures::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::{self, BufRead, IsTerminal};
 use std::time::Duration;
 use url::Url;
 
-use smugglex::cli::Cli;
+use smugglex::cli::{Cli, DEFAULT_CHECKS, THOROUGH_CHECKS};
 use smugglex::desync::{ConnectionDesyncParams, run_cl0_check, run_zero_cl_check};
 use smugglex::error::{Result, SmugglexError};
 use smugglex::exploit::{
@@ -14,6 +15,7 @@ use smugglex::exploit::{
     test_localhost_access_with_authority, test_path_fuzz_with_authority,
 };
 use smugglex::fingerprint::{fingerprint_target_with_authority, suggest_checks};
+use smugglex::h2c::{H2cRequest, run_h2c_check};
 use smugglex::http;
 use smugglex::model::{CheckResult, FingerprintInfo, ScanResults};
 use smugglex::mutator::{Mutator, MutatorConfig};
@@ -21,16 +23,17 @@ use smugglex::output::{
     build_batch_results, log_scan_results, print_batch_json, save_batch_to_file,
     save_scan_results_to_file,
 };
-use smugglex::parser::{ParserDiscrepancyParams, run_parser_discrepancy_check_with_authority};
+use smugglex::parser::{ParserDiscrepancyParams, run_parser_discrepancy_check_in_session};
 use smugglex::payloads::{
     PayloadTier, ProbeDirection, get_cl_edge_case_payloads, get_cl_te_payloads_for,
-    get_h2_payloads, get_h2c_payloads, get_te_cl_payloads_for, get_te_te_payloads_for,
+    get_h2_payloads, get_h2c_payloads_for, get_te_cl_payloads_for, get_te_te_payloads_for,
 };
 use smugglex::raw_request::{
     merge_headers, parse_raw_request, validate_host_header_value, validate_http_method,
 };
 use smugglex::scanner::{
-    CheckParams, is_truncated_request, leaves_chunked_residue, run_checks_for_type, strands_bytes,
+    BLOCKED, CheckParams, ScanSession, is_truncated_request, leaves_chunked_residue,
+    run_checks_for_type_in_session,
 };
 use smugglex::utils::{LogLevel, fetch_cookies_with_authority, is_machine, log, set_machine};
 
@@ -44,7 +47,7 @@ fn strings_to_bytes(payloads: Vec<String>) -> Vec<Vec<u8>> {
 type PayloadFn = fn(PayloadTier, &str, &str, &str, &[String], &[String]) -> Vec<Vec<u8>>;
 
 /// Diagnostic suffix for probes withheld because the target's desync direction is
-/// already confirmed and they would strand bytes on its back-end connection.
+/// already confirmed (see [`ScanSession::withholds`]).
 fn skip_reason(confirmed: ProbeDirection) -> &'static str {
     match confirmed {
         ProbeDirection::ClTe => "cl_te_confirmed",
@@ -55,37 +58,33 @@ fn skip_reason(confirmed: ProbeDirection) -> &'static str {
 /// Move `cl-te` to the front, keeping the order of everything else.
 ///
 /// The TE.CL-direction probes (`te-cl`, the second pass of `te-te`, parts of
-/// `cl-edge`, `h2` and `h2c`) strand a byte on the back-end connection of a CL.TE
+/// `cl-edge` and `h2`) strand a byte on the back-end connection of a CL.TE
 /// target, where it corrupts another client's request. Whether the target is one
 /// has to be known before any of them is sent, whatever order was suggested.
 fn run_cl_te_first<T>(checks: &mut [(&str, T)]) {
     checks.sort_by_key(|(name, _)| *name != "cl-te");
 }
 
-/// Apply `--fuzz`, `--max-payloads` and the safety filter for an already confirmed
-/// desync direction to a check's payloads. Returns the payloads to send and how many the filter withheld.
+/// Apply `--fuzz`, `--max-payloads` and the filter for an already confirmed desync
+/// direction to a check's payloads. Returns the payloads to send and how many the
+/// filter withheld.
 fn prepare_payloads(
     seeds: Vec<Vec<u8>>,
     fuzz_seed: Option<u64>,
     max_payloads: Option<usize>,
-    confirmed: Option<ProbeDirection>,
+    session: &ScanSession,
 ) -> (Vec<Vec<u8>>, usize) {
     let mut payloads = seeds;
-    let mut withheld = 0;
-    if let Some(direction) = confirmed {
-        let before = payloads.len();
-        payloads.retain(|payload| !strands_bytes(payload, direction));
-        withheld = before - payloads.len();
-    }
+    let before = payloads.len();
+    payloads.retain(|payload| !session.withholds(payload));
+    let withheld = before - payloads.len();
 
     if let Some(seed) = fuzz_seed {
         payloads = mutate_payloads(payloads, seed);
         // Mutated line endings can leave the header block open, and a mutated
         // Content-Length can exceed the body. Either stalls healthy servers too.
         payloads.retain(|payload| !is_truncated_request(payload));
-        if let Some(direction) = confirmed {
-            payloads.retain(|payload| !strands_bytes(payload, direction));
-        }
+        payloads.retain(|payload| !session.withholds(payload));
         // Mutation appends its results after all seeds, so restore the order the
         // seeds came in: CL.TE direction first, TE.CL direction last.
         payloads.sort_by_key(|payload| leaves_chunked_residue(payload));
@@ -122,23 +121,24 @@ fn mutate_payloads(seeds: Vec<Vec<u8>>, seed: u64) -> Vec<Vec<u8>> {
     payloads
 }
 
-/// Result of a check that was not run, so that it is never missing from the
-/// report without an explanation.
-fn skipped_check(check_name: &str, reason: &str) -> CheckResult {
-    CheckResult {
-        check_type: check_name.to_string(),
-        vulnerable: false,
-        payload_index: None,
-        normal_status: "SKIPPED".to_string(),
-        attack_status: None,
-        normal_duration_ms: 0,
-        attack_duration_ms: None,
-        timestamp: chrono::Utc::now().to_rfc3339(),
-        payload: None,
-        confidence: None,
-        detection_signals: Vec::new(),
-        diagnostics: vec![format!("skipped:{reason}")],
-    }
+/// Run `job` on every input, at most `concurrency` at a time, and return the
+/// results in input order. A slow job occupies one slot and nothing else: the next
+/// input starts as soon as any running job ends.
+async fn run_concurrently<T, R, F: Future<Output = R>>(
+    inputs: Vec<T>,
+    concurrency: usize,
+    job: impl Fn(T) -> F,
+) -> Vec<R> {
+    let jobs = inputs.into_iter().enumerate().map(|(index, input)| {
+        let running = job(input);
+        async move { (index, running.await) }
+    });
+    let mut results: Vec<(usize, R)> = futures::stream::iter(jobs)
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 #[derive(Debug)]
@@ -409,43 +409,20 @@ async fn main() -> Result<()> {
     }
 
     // Collect every target outcome for the batch report and final exit code.
-    let mut outcomes: Vec<ScanOutcome> = Vec::with_capacity(urls.len());
-
-    if cli.concurrency > 1 {
-        for chunk in urls.chunks(cli.concurrency) {
-            let mut handles = Vec::new();
-            for target_url in chunk {
-                let url = target_url.clone();
-                let cli_ref = cli.clone();
-                handles.push((
-                    url.clone(),
-                    tokio::spawn(async move { scan_one_target(url, cli_ref).await }),
-                ));
-            }
-            for (target, handle) in handles {
-                match handle.await {
-                    Ok(outcome) => outcomes.push(outcome),
-                    Err(join_err) => {
-                        if !is_machine() {
-                            log(
-                                LogLevel::Error,
-                                &format!("worker task failed for {}: {}", target, join_err),
-                            );
-                        }
-                        outcomes.push(ScanOutcome::Failure {
-                            target,
-                            error: format!("worker task failed: {}", join_err),
-                        });
-                    }
+    let outcomes = run_concurrently(urls, cli.concurrency, |target| {
+        // A task of its own, so that a panic costs one target and not the batch.
+        let scan = tokio::spawn(scan_one_target(target.clone(), cli.clone()));
+        async move {
+            scan.await.unwrap_or_else(|join_err| {
+                let error = format!("worker task failed: {join_err}");
+                if !is_machine() {
+                    log(LogLevel::Error, &format!("{target}: {error}"));
                 }
-            }
+                ScanOutcome::Failure { target, error }
+            })
         }
-    } else {
-        for target_url in urls {
-            let outcome = scan_one_target(target_url, cli.clone()).await;
-            outcomes.push(outcome);
-        }
-    }
+    })
+    .await;
 
     let any_vulnerable = outcomes.iter().any(|o| o.is_vulnerable());
     let any_failures = outcomes.iter().any(outcome_is_failure);
@@ -794,13 +771,13 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
     // their extended-ASCII TE obfuscations reach the wire verbatim. The h2c/h2/
     // cl-edge families are pure ASCII and return `Vec<String>`; wrap them so the
     // whole dispatch table shares one byte-oriented signature.
-    // Only the TE families have tiers; h2c, h2 and cl-edge always send everything.
+    // Only the TE and h2c families have tiers; h2 and cl-edge always send everything.
     let all_checks: [(&str, PayloadFn); 6] = [
         ("cl-te", get_cl_te_payloads_for),
         ("te-cl", get_te_cl_payloads_for),
         ("te-te", get_te_te_payloads_for),
-        ("h2c", |_, p, h, m, c, k| {
-            strings_to_bytes(get_h2c_payloads(p, h, m, c, k))
+        ("h2c", |t, p, h, m, c, k| {
+            strings_to_bytes(get_h2c_payloads_for(t, p, h, m, c, k))
         }),
         ("h2", |_, p, h, m, c, k| {
             strings_to_bytes(get_h2_payloads(p, h, m, c, k))
@@ -821,22 +798,21 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
             .into_iter()
             .filter(|(name, _)| selected_checks.contains(name))
             .collect()
-    } else if let Some(ref order) = suggested_order {
-        let mut ordered = Vec::new();
-        for name in order {
-            if let Some(entry) = all_checks.iter().find(|(n, _)| n == name) {
-                ordered.push(*entry);
-            }
-        }
-        ordered
     } else {
-        all_checks.to_vec()
+        let mut order = suggested_order.unwrap_or_else(|| DEFAULT_CHECKS.to_vec());
+        if cli.thorough {
+            order.extend(THOROUGH_CHECKS);
+        }
+        order
+            .iter()
+            .filter_map(|name| all_checks.iter().find(|(n, _)| n == name).copied())
+            .collect()
     };
     run_cl_te_first(&mut checks_to_run);
 
     let mut results = Vec::new();
     let mut found_vulnerability = false;
-    let mut confirmed_direction: Option<ProbeDirection> = None;
+    let mut session = ScanSession::new(&cli.headers, &cookies, cli.thorough);
     // Track whether any check reached the target so an unreachable host is reported as an error.
     let mut any_check_reachable = false;
 
@@ -893,14 +869,8 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
             break;
         }
 
-        if confirmed_direction == Some(ProbeDirection::ClTe) && *check_name == "te-cl" {
-            if !is_machine() {
-                log(
-                    LogLevel::Info,
-                    "te-cl skipped: its probes would leave bytes on the back-end connection of a target vulnerable to CL.TE",
-                );
-            }
-            results.push(skipped_check(check_name, skip_reason(ProbeDirection::ClTe)));
+        if session.is_blocked() {
+            results.push(CheckResult::skipped(check_name, BLOCKED));
             pb.inc(1);
             continue;
         }
@@ -917,8 +887,25 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
             seeds,
             cli.fuzz.then_some(cli.fuzz_seed),
             cli.max_payloads,
-            confirmed_direction,
+            &session,
         );
+        let confirmed_direction = session.confirmed_direction();
+        if let Some(direction) = confirmed_direction
+            && payloads.is_empty()
+        {
+            if !is_machine() {
+                log(
+                    LogLevel::Info,
+                    &format!(
+                        "{check_name} skipped: on a target vulnerable to {}, its probes would repeat that finding or leave bytes on the back-end connection",
+                        direction.label()
+                    ),
+                );
+            }
+            results.push(CheckResult::skipped(check_name, skip_reason(direction)));
+            pb.inc(1);
+            continue;
+        }
 
         let params = CheckParams {
             pb: &pb,
@@ -937,7 +924,19 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
             baseline_count: cli.baseline_count,
         };
 
-        match run_checks_for_type(params).await {
+        let check = if *check_name == "h2c" {
+            // Judged by the HTTP/2 connection behind a 101, not by timing.
+            let request = H2cRequest {
+                authority: host_header,
+                custom_headers: &cli.headers,
+                cookies: &cookies,
+                proxy: cli.proxy.as_deref(),
+            };
+            run_h2c_check(params, request).await
+        } else {
+            run_checks_for_type_in_session(params, &mut session).await
+        };
+        match check {
             Ok(mut result) => {
                 // A returned result means the baseline was measured, so the
                 // target answered at least one request.
@@ -950,13 +949,6 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                         "skipped_payloads:{}={withheld}",
                         skip_reason(direction)
                     ));
-                }
-                if result.vulnerable {
-                    match *check_name {
-                        "cl-te" => confirmed_direction = Some(ProbeDirection::ClTe),
-                        "te-cl" => confirmed_direction = Some(ProbeDirection::TeCl),
-                        _ => {}
-                    }
                 }
                 results.push(result);
                 pb.inc(1);
@@ -972,9 +964,33 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                 pb.inc(1);
             }
         }
+        if let Some(reason) = session.block_reason() {
+            log(
+                LogLevel::Warning,
+                &format!(
+                    "{display_target} blocks or rate limits the scan: during {check_name} it stopped answering ordinary requests as before (now: {reason}). Skipping the remaining checks; try again later, with --delay"
+                ),
+            );
+        }
     }
 
-    if parser_discrepancy_selected && !(cli.exit_first && found_vulnerability) {
+    // Only the checks above can find out that the target is blocking the scan.
+    let blocked = session.is_blocked();
+    if blocked && !(cli.exit_first && found_vulnerability) {
+        for (check_name, selected) in [
+            ("parser-discrepancy", parser_discrepancy_selected),
+            ("cl-0", cl0_selected),
+            ("0-cl", zero_cl_selected),
+            ("h2-downgrade", h2_downgrade_selected),
+        ] {
+            if selected {
+                results.push(CheckResult::skipped(check_name, BLOCKED));
+                pb.inc(1);
+            }
+        }
+    }
+
+    if parser_discrepancy_selected && !blocked && !(cli.exit_first && found_vulnerability) {
         let current_check = checks_to_run.len() + 1;
         if !cli.verbose && !is_machine() {
             pb.set_message(format!(
@@ -982,7 +998,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                 current_check, total_checks
             ));
         }
-        let result = run_parser_discrepancy_check_with_authority(
+        let result = run_parser_discrepancy_check_in_session(
             ParserDiscrepancyParams {
                 pb: &pb,
                 host,
@@ -995,13 +1011,14 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
                 timeout: cli.timeout,
                 verbose: network_verbose,
                 max_payloads: cli.max_payloads,
-                confirmed_direction,
+                confirmed_direction: session.confirmed_direction(),
                 baseline_count: cli.baseline_count,
                 delay: cli.delay,
                 current_check,
                 total_checks,
             },
             host_header,
+            &mut session,
         )
         .await;
         match result {
@@ -1026,7 +1043,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         pb.inc(1);
     }
 
-    if cl0_selected && !(cli.exit_first && found_vulnerability) {
+    if cl0_selected && !blocked && !(cli.exit_first && found_vulnerability) {
         let current_check = checks_to_run.len() + parser_discrepancy_selected as usize + 1;
         if !cli.verbose && !is_machine() {
             pb.set_message(format!(
@@ -1071,7 +1088,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
         pb.inc(1);
     }
 
-    if zero_cl_selected && !(cli.exit_first && found_vulnerability) {
+    if zero_cl_selected && !blocked && !(cli.exit_first && found_vulnerability) {
         let current_check =
             checks_to_run.len() + parser_discrepancy_selected as usize + cl0_selected as usize + 1;
         if !cli.verbose && !is_machine() {
@@ -1120,7 +1137,7 @@ async fn scan_one_target(target: String, cli: Cli) -> ScanOutcome {
     // Real HTTP/2 downgrade smuggling (H2.CL / H2.TE) over ALPN h2. Runs after
     // the HTTP/1.1 checks because it uses a genuine HTTP/2 client rather than a
     // payload string.
-    if h2_downgrade_selected && !(cli.exit_first && found_vulnerability) {
+    if h2_downgrade_selected && !blocked && !(cli.exit_first && found_vulnerability) {
         if !cli.verbose && !is_machine() {
             pb.set_message(format!(
                 "[{}/{}] checking h2-downgrade",
@@ -1543,8 +1560,44 @@ async fn run_exploits(params: &ExploitParams<'_>) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Session of a thorough scan, which withholds residue probes only.
+    fn thorough_session(confirmed_by: Option<&str>) -> ScanSession {
+        let mut session = ScanSession::new(&[], &[], true);
+        if let Some(check) = confirmed_by {
+            session.record_finding(check);
+        }
+        session
+    }
+
     fn te_te_payloads() -> Vec<Vec<u8>> {
         get_te_te_payloads_for(PayloadTier::Full, "/", "h.test", "POST", &[], &[])
+    }
+
+    #[tokio::test]
+    async fn a_slow_job_holds_back_nothing_but_its_own_slot() {
+        use std::sync::Mutex;
+
+        let log = Mutex::new((0usize, 0usize, Vec::new())); // running, peak, finished
+        let results = run_concurrently(vec![400, 10, 10, 10, 10], 2, |millis: u64| {
+            let log = &log;
+            async move {
+                {
+                    let mut log = log.lock().unwrap();
+                    log.0 += 1;
+                    log.1 = log.1.max(log.0);
+                }
+                tokio::time::sleep(Duration::from_millis(millis)).await;
+                let mut log = log.lock().unwrap();
+                log.0 -= 1;
+                log.2.push(millis);
+                millis + 1
+            }
+        })
+        .await;
+        assert_eq!(results, [401, 11, 11, 11, 11], "results keep input order");
+        let (_, peak, finished) = log.into_inner().unwrap();
+        assert_eq!(peak, 2);
+        assert_eq!(finished, [10, 10, 10, 10, 400], "all others ran meanwhile");
     }
 
     #[test]
@@ -1559,7 +1612,8 @@ mod tests {
 
     #[test]
     fn fuzzing_keeps_the_cl_te_pass_ahead_of_the_te_cl_pass() {
-        let (payloads, withheld) = prepare_payloads(te_te_payloads(), Some(42), None, None);
+        let (payloads, withheld) =
+            prepare_payloads(te_te_payloads(), Some(42), None, &thorough_session(None));
         assert_eq!(withheld, 0);
         assert!(
             payloads.len() > te_te_payloads().len(),
@@ -1578,8 +1632,12 @@ mod tests {
     fn residue_probes_are_withheld_with_and_without_fuzzing() {
         let seeds = te_te_payloads();
         for fuzz_seed in [None, Some(42)] {
-            let (payloads, withheld) =
-                prepare_payloads(seeds.clone(), fuzz_seed, None, Some(ProbeDirection::ClTe));
+            let (payloads, withheld) = prepare_payloads(
+                seeds.clone(),
+                fuzz_seed,
+                None,
+                &thorough_session(Some("cl-te")),
+            );
             assert_eq!(withheld, seeds.len() / 2);
             assert!(!payloads.is_empty());
             assert!(
@@ -1592,10 +1650,9 @@ mod tests {
 
     #[test]
     fn confirmed_te_cl_withholds_long_chunked_bodies() {
-        let te_cl = Some(ProbeDirection::TeCl);
+        let te_cl = &thorough_session(Some("te-cl"));
         let long_body = |payload: &[u8]| payload.ends_with(b"1\r\nA\r\n0\r\n\r\n");
         let families = [
-            get_h2c_payloads("/", "h.test", "POST", &[], &[]),
             get_h2_payloads("/", "h.test", "POST", &[], &[]),
             get_cl_edge_case_payloads("/", "h.test", "POST", &[], &[]),
         ];
@@ -1615,8 +1672,12 @@ mod tests {
 
     #[test]
     fn max_payloads_applies_after_filtering() {
-        let (payloads, _) =
-            prepare_payloads(te_te_payloads(), None, Some(3), Some(ProbeDirection::ClTe));
+        let (payloads, _) = prepare_payloads(
+            te_te_payloads(),
+            None,
+            Some(3),
+            &thorough_session(Some("cl-te")),
+        );
         assert_eq!(payloads, te_te_payloads()[..3]);
     }
 
