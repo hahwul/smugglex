@@ -1,4 +1,4 @@
-# Regression bench: runs the default smugglex checks against 16 local targets
+# Regression bench: runs the default smugglex checks against 20 local targets
 # and asserts three things per target: which check types are reported, which must
 # not be, and how many connections the scan may open.
 #
@@ -26,6 +26,8 @@ MAX_CONNS_CLEAN = 110 # nothing to find, or a ban the scan has to notice
 MAX_CONNS_CHAIN =  70 # a finding, which spares the later checks most probes
 MAX_CONNS_STALL =  40 # a WAF that stalls on a header, learned once per scan
 MAX_CONNS_H2    =  10 # one of the HTTP/2 checks alone, over TLS
+MAX_CONNS_PARSE =  25 # parser-discrepancy alone, nothing to find
+MAX_CONNS_SPLIT =  35 # parser-discrepancy alone, a finding it has to confirm
 
 # smugglex `--timeout`. The mocks answer 408/504 after 2 s, just below it.
 SCAN_TIMEOUT = 3
@@ -445,6 +447,89 @@ class Chain < Mock
   end
 end
 
+# How a hop reads a header with whitespace before its colon.
+enum SpacedName
+  Visible  # as if the whitespace were not there
+  Hidden   # as an unknown header, which it passes on
+  Rejected # as an error
+end
+
+# A server that insists on one valid Host and valid lengths. With `upstream` it
+# is a proxy that passes on, byte for byte, what it has no objection to.
+class HeaderHop < Mock
+  def initialize(@name : String, @spaced : SpacedName, @upstream : HeaderHop? = nil)
+  end
+
+  def start : Nil
+    @upstream.try(&.start)
+    super
+  end
+
+  # The scanner declares no body, so a request ends with its head.
+  private def serve(socket : TCPSocket)
+    raw_head = Lab::Reader.new(socket, socket).until("\r\n\r\n")
+    head = Lab.latin1(raw_head)
+    stats.record(head)
+    if !acceptable?(head)
+      answer(socket, "400 Bad Request", "bad")
+    elsif upstream = @upstream
+      forward(socket, raw_head, upstream.port)
+    else
+      answer(socket, *application(head))
+    end
+  end
+
+  private def answer(socket : TCPSocket, status : String, body : String)
+    stats.body_bytes += body.bytesize
+    socket.write(Lab.http_response(body, status, server: @name))
+  end
+
+  private def forward(socket : TCPSocket, raw_head : Bytes, port : Int32)
+    upstream = TCPSocket.new(Lab::HOST, port, connect_timeout: UPSTREAM_LIMIT)
+    begin
+      upstream.write(raw_head)
+      replies = Lab::Reader.new(upstream, upstream)
+      head = replies.until("\r\n\r\n")
+      body = replies.take(Lab.content_length(Lab.latin1(head)) || 0)
+      stats.body_bytes += body.size
+      socket.write(head + body)
+    ensure
+      Lab.release(upstream)
+    end
+  rescue ex : Socket::ConnectError
+    Lab::PortWatch.report_failure(ex)
+    raise ex
+  end
+
+  private def acceptable?(head : String) : Bool
+    fields = read_fields(head)
+    return false if fields.nil?
+    hosts = fields.select { |name, _| name == "host" }
+    lengths = fields.select { |name, _| name == "content-length" }
+    hosts.size == 1 && hosts[0][1].matches?(/\A[\w.:-]+\z/) &&
+      lengths.all? { |_, value| value.matches?(/\A\d+\z/) }
+  end
+
+  # Names and values as this hop reads them, or nil if it rejects the request.
+  private def read_fields(head : String) : Array({String, String})?
+    fields = [] of {String, String}
+    Lab.header_lines(head).each do |line|
+      if line.starts_with?(' ') && (previous = fields.pop?) # obs-fold
+        fields << {previous[0], "#{previous[1]} #{line.strip}".strip}
+        next
+      end
+      name, colon, value = line.partition(':')
+      next if colon.empty?
+      if name.ends_with?(' ') || name.ends_with?('\t')
+        return nil if @spaced.rejected?
+        name = name.rstrip if @spaced.visible?
+      end
+      fields << {name.downcase, value.strip}
+    end
+    fields
+  end
+end
+
 # TLS HTTP/2 front-end that rewrites requests for an HTTP/1.1 back-end and keeps
 # the declared body length. A stream that ends before its declared body leaves
 # the back-end waiting; a request that delivers its body is answered at once.
@@ -544,8 +629,9 @@ end
 # must not be; a target that expects nothing forbids everything. Any other
 # finding is shown but not judged, since one desync is often visible to several
 # checks. `notes`: diagnostics that must be in the report. `only`: run just this
-# check, over TLS. `known_gap`: why the target is allowed to miss its
-# expectations; it is then listed as GAP instead of FAIL.
+# check. `tls`: scan https, without verifying the certificate. `known_gap`: why
+# the target is allowed to miss its expectations; it is then listed as GAP
+# instead of FAIL.
 record Target,
   name : String,
   mock : Mock,
@@ -554,14 +640,15 @@ record Target,
   forbidden : Array(String) = [] of String,
   notes : Array(String) = [] of String,
   only : String? = nil,
+  tls : Bool = false,
   known_gap : String? = nil do
   def scan_args : Array(String)
-    common = ["--json", "--timeout", SCAN_TIMEOUT.to_s]
+    args = ["--json", "--timeout", SCAN_TIMEOUT.to_s]
     if check = only
-      common + ["--insecure", "--checks", check, "https://#{Lab::HOST}:#{mock.port}/"]
-    else
-      common + ["http://#{Lab::HOST}:#{mock.port}/"]
+      args << "--checks" << check
     end
+    args << "--insecure" if tls
+    args << "#{tls ? "https" : "http"}://#{Lab::HOST}:#{mock.port}/"
   end
 
   # Checks without which the scan did not do its job.
@@ -581,10 +668,14 @@ def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
     Target.new("waf_tarpit", TarpitWaf.new, MAX_CONNS_STALL),
     Target.new("h2c_native", H2cOrigin.new, MAX_CONNS_CLEAN, notes: ["h2c_upgrade_accepted"]),
     Target.new("h2c_101", H2cSilence.new, MAX_CONNS_CLEAN, notes: ["h2c_101_without_tunnel"]),
+    Target.new("header_strict", HeaderHop.new("app", :rejected), MAX_CONNS_PARSE, only: "parser-discrepancy",
+      notes: ["technique_rejected:space-before-colon=400"]),
+    Target.new("header_lenient", HeaderHop.new("app", :visible), MAX_CONNS_PARSE, only: "parser-discrepancy"),
     # --- vulnerable ---
     Target.new("h2c_tunnel", H2cFront.new, MAX_CONNS_CLEAN, expected: ["h2c"],
       forbidden: ["cl-te", "te-cl", "te-te", "cl-edge"]),
-    Target.new("h2c_tls", TlsFront.new(tls, H2cFront.new), MAX_CONNS_H2, expected: ["h2c"], only: "h2c"),
+    Target.new("h2c_tls", TlsFront.new(tls, H2cFront.new), MAX_CONNS_H2, expected: ["h2c"],
+      only: "h2c", tls: true),
     Target.new("clte", Chain.new(front: :never, back: :strict), MAX_CONNS_CHAIN,
       expected: ["cl-te"], forbidden: ["te-cl"]),
     Target.new("tecl", Chain.new(front: :strict, back: :never), MAX_CONNS_CHAIN,
@@ -595,9 +686,13 @@ def targets(tls : OpenSSL::SSL::Context::Server) : Array(Target)
       Chain.new(front: :strict, back: :space_before_colon, back_limit: 0.5.seconds), MAX_CONNS_CHAIN,
       expected: ["cl-te"], forbidden: ["te-cl"]),
     Target.new("h2_hang", H2Downgrade.new(tls, gateway_limit: nil), MAX_CONNS_H2,
-      expected: ["h2-downgrade"], only: "h2-downgrade"),
+      expected: ["h2-downgrade"], only: "h2-downgrade", tls: true),
     Target.new("h2_504", H2Downgrade.new(tls, gateway_limit: 2.seconds), MAX_CONNS_H2,
-      expected: ["h2-downgrade"], only: "h2-downgrade"),
+      expected: ["h2-downgrade"], only: "h2-downgrade", tls: true),
+    Target.new("header_hv", HeaderHop.new("edge", :hidden, HeaderHop.new("app", :visible)), MAX_CONNS_SPLIT,
+      expected: ["parser-discrepancy"], only: "parser-discrepancy"),
+    Target.new("header_vh", HeaderHop.new("edge", :visible, HeaderHop.new("app", :hidden)), MAX_CONNS_SPLIT,
+      expected: ["parser-discrepancy"], only: "parser-discrepancy"),
   ]
 end
 

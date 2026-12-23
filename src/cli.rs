@@ -241,7 +241,7 @@ pub struct Cli {
     /// h2 sends HTTP/2 syntax as HTTP/1.1 text and runs only when named or with --thorough.
     /// cl-0 performs a same-connection response-queue probe and is opt-in because it is stateful.
     /// 0-cl uses an Expect/body pause probe and is opt-in because it is stateful.
-    /// parser-discrepancy performs a focused control-vs-probe response comparison and is opt-in.
+    /// parser-discrepancy finds header lines that one of two servers in a row reads and the other misses, and is opt-in.
     #[arg(help_heading = "DETECT", short = 'c', long = "checks")]
     pub checks: Option<String>,
 

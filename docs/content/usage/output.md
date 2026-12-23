@@ -78,7 +78,10 @@ A check without a finding is not always a clean result. The `diagnostics` array 
 | `early_termination:header_reactive_stall` | The target stalls on the `Transfer-Encoding` header itself, so the check stopped sending payloads with that header |
 | `skipped_payloads:header_reactive=N` | `N` payloads were left out because their `Transfer-Encoding` line already stalled that way in an earlier check |
 | `skipped:header_reactive` | The check did not run because that applies to all its payloads |
-| `target_state_changed` | The target's answers changed during the second-request probe of `cl-te`, with or without a planted byte |
+| `target_state_changed` | The target's answers changed during the second-request probe of `cl-te`, with or without a planted byte, or during `parser-discrepancy`. The check is incomplete |
+| `parser_baseline_no_response` | `parser-discrepancy` got no answer to an ordinary request |
+
+The `h2c` and `parser-discrepancy` checks have more diagnostics of their own, see [H2C](/checks/h2c/#diagnostics) and [Parser Discrepancy](/checks/parser-discrepancy/#diagnostics).
 
 A skipped check has the `normal_status` value `SKIPPED`.
 

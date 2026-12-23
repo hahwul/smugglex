@@ -42,7 +42,7 @@ Available checks: `cl-te`, `te-cl`, `te-te`, `h2c`, `h2`, `cl-edge`, `cl-0`, `0-
 
 With no `--checks`, smugglex runs the default set: `cl-te`, `te-cl`, `te-te`, `h2c`, `cl-edge` (plus `h2-downgrade` on `https` targets). `h2` runs only when named or with `--thorough`. The stateful/differential checks (`cl-0`, `0-cl`, `parser-discrepancy`) are opt-in and run only when named explicitly.
 
-By default, `cl-te`, `te-cl` and `te-te` send a core set with one technique per distinct parser behavior. `--thorough` sends every known variation, almost five times as many payloads for these checks. It also adds four upgrade variants to `h2c`. The other checks always send all their payloads. `--fuzz` and `--max-payloads` apply to whichever set is active. `te-te` tests the CL.TE direction before the TE.CL direction, so a low `--max-payloads` can leave the second direction untested.
+By default, `cl-te`, `te-cl` and `te-te` send a core set with one technique per distinct parser behavior. `--thorough` sends every known variation, almost five times as many payloads for these checks. It also adds four upgrade variants to `h2c` and the framing audit to `parser-discrepancy`. The other checks always send all their payloads. `--fuzz` and `--max-payloads` apply to whichever set is active. `te-te` tests the CL.TE direction before the TE.CL direction, so a low `--max-payloads` can leave the second direction untested.
 
 `cl-te` always runs first, also with `--fingerprint`. Once `cl-te` or `te-cl` finds a vulnerability, later checks leave out payloads that would only prove the same direction again. `--thorough` sends those too, so that the report lists every technique that works. Payloads that would corrupt other users' requests on that target are always left out.
 
@@ -54,7 +54,7 @@ The checks of one target share what they learn. If the target starts blocking or
 
 `h2-downgrade` speaks real HTTP/2 (ALPN `h2`) to detect H2.CL / H2.TE and only runs on `https` targets; it connects directly and does not route through `--proxy`.
 
-`parser-discrepancy` is an opt-in differential audit. It compares a bounded corpus of CL/TE probes with framing-stripped controls and records status/body/timeout differences in JSON diagnostics; only repeatable timeout-backed differences are promoted to a vulnerability.
+`parser-discrepancy` is opt-in. It looks for a header that one of two servers reads and the other misses, and needs no timeouts for it. `--thorough` adds an audit that compares a sample of CL/TE payloads with unambiguous control requests. It reports only repeatable timeouts and records other differences in the JSON diagnostics. `--max-payloads` limits both together, masked headers first. See [Parser Discrepancy](/checks/parser-discrepancy/).
 
 ## Output
 
