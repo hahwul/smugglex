@@ -16,12 +16,12 @@ see [`desync/`](desync/README.md).
 ## Usage
 
 ```sh
-just lab               # builds the release binary + runs validate.cr
-just lab-bench         # builds the release binary + runs bench.cr
+ruto lab               # builds the release binary + runs validate.cr
+ruto lab-bench         # builds the release binary + runs bench.cr
 
 # only some scenarios / targets
-just lab FP_clean TP_clte_status
-just lab-bench plain clte
+ruto lab -- FP_clean TP_clte_status
+ruto lab-bench -- plain clte
 
 # another build (relative paths start at the current directory)
 SMUGGLEX=/path/to/smugglex crystal run lab/validate.cr

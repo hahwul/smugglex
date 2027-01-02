@@ -1,75 +1,65 @@
-alias b := build
-alias d := dev
-alias ds := docs-serve
-alias t := test
-alias vc := version-check
-alias vu := version-update
-
-# List available tasks.
-default:
-    @just --list
-
+# @group build
+# @alias b
 # Build release binary.
-[group('build')]
 build:
     cargo build --release
 
+# @group build
+# @alias d
 # Build debug binary.
-[group('build')]
 dev:
     cargo build
 
+# @group build
 # Update Nix flake lock.
-[group('build')]
 nix-update:
     nix flake update
 
+# @group documents
+# @alias ds
 # Serve docs site locally.
-[group('documents')]
 docs-serve:
     hwaro serve -i docs --base-url="http://localhost:3000"
 
+# @group documents
 # Install docs dependencies (macOS).
-[group('documents')]
 docs-dependencies:
     brew install hahwul/hwaro/hwaro
 
-#[group('development')]
-#fix:
-#    cargo fmt
-#    cargo clippy --fix --allow-dirty
-
+# @group release
+# @alias vc
 # Report smugglex version across Cargo.toml, Cargo.lock, flake.nix, snap, aur.
-[group('release')]
 version-check:
     crystal run scripts/version_check.cr
 
+# @group release
+# @alias vu
 # Bump smugglex version in lockstep across all version-bearing files.
-[group('release')]
 version-update:
     crystal run scripts/version_update.cr
 
+# @group test
+# @alias t
 # Run unit tests.
-[group('test')]
 test:
     cargo test
 
+# @group test
 # Run all tests including ignored ones.
-[group('test')]
 test_all:
     cargo test -- --include-ignored
 
+# @group test
 # End-to-end validation against local mock smuggling backends.
-[group('test')]
-lab *names:
+lab:
     # Runs smugglex against local mock backends simulating canonical FP/TP
     # smuggling scenarios. Tests SMUGGLEX=/path/to/binary if set, else a fresh
     # release build.
     [ -n "${SMUGGLEX:-}" ] || cargo build --release
-    crystal run lab/validate.cr -- {{names}}
+    crystal run lab/validate.cr -- "$@"
 
+# @group test
 # Regression bench: verdict, check label and request count per local target.
-[group('test')]
-lab-bench *names:
+lab-bench:
     [ -n "${SMUGGLEX:-}" ] || cargo build --release
-    crystal run lab/bench.cr -- {{names}}
+    crystal run lab/bench.cr -- "$@"
